@@ -1,0 +1,221 @@
+#pragma once
+// The Reforging Bench's controls in the live UI tree (Ui.* snapshot read by
+// TabletReforgeController::ReadUi into a flat node list, parents by index). Pure functions over that
+// list: tests/SelectionTests.cpp and tests/GameTextTests.cpp drive them with synthetic and recorded
+// layouts.
+#include "GameText.h"
+#include "TabletTypes.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace TabletReforge {
+using TabletHelper::ContainsCI;
+using TabletHelper::ToLowerCopy;
+
+// One visible UI element: its address, the index of its parent in the same list (-1 for the root),
+// its locale-independent control name, its LOCALIZED string id and its screen rectangle (client px).
+struct BenchNode {
+    uintptr_t address = 0;
+    int parent = -1;
+    std::string name, text;
+    float x = 0, y = 0, w = 0, h = 0;
+    float CenterX() const { return x + w / 2; }
+    float CenterY() const { return y + h / 2; }
+};
+
+struct BenchTargets {
+    BenchNode panel, button, output;
+};
+
+// Two controls at the same place (centres within 12 px): the same control republished.
+inline bool SameUiPoint(const BenchNode& a, const BenchNode& b) {
+    return std::abs(a.CenterX() - b.CenterX()) <= 12 && std::abs(a.CenterY() - b.CenterY()) <= 12;
+}
+
+// b lies inside a grown by `margin` on every side.
+inline bool UiInsideExpanded(const BenchNode& a, const BenchNode& b, float margin) {
+    return b.x >= a.x - margin && b.y >= a.y - margin &&
+        b.x + b.w <= a.x + a.w + margin && b.y + b.h <= a.y + a.h + margin;
+}
+
+// Node `child` is `ancestor` or below it (bounded by the list size: a cycle cannot loop).
+inline bool Descendant(const std::vector<BenchNode>& nodes, size_t child, size_t ancestor) {
+    for (size_t step = 0; step < nodes.size() && child < nodes.size(); ++step) {
+        if (child == ancestor) return true;
+        if (nodes[child].parent < 0) return false;
+        child = static_cast<size_t>(nodes[child].parent);
+    }
+    return false;
+}
+
+inline std::optional<size_t> LowestCommonAncestor(const std::vector<BenchNode>& nodes, size_t a, size_t b) {
+    std::vector<size_t> chainOfA;
+    for (size_t step = 0; step < nodes.size() && a < nodes.size(); ++step) {
+        chainOfA.push_back(a);
+        if (nodes[a].parent < 0) break;
+        a = static_cast<size_t>(nodes[a].parent);
+    }
+    for (size_t step = 0; step < nodes.size() && b < nodes.size(); ++step) {
+        if (std::find(chainOfA.begin(), chainOfA.end(), b) != chainOfA.end()) return b;
+        if (nodes[b].parent < 0) break;
+        b = static_cast<size_t>(nodes[b].parent);
+    }
+    return std::nullopt;
+}
+
+// The control `expected` (taken from an earlier walk) is still the live one the next click is meant
+// for: the same element, visible with every ancestor up to `ancestor`, the same control name and text,
+// within 2 px of the same rectangle. A control of a pane the game hid since (the Tablets subtab's
+// category and page buttons and grid while the Fragments subtab is shown) is not live. `ui` reads the
+// live interface: Read(address) -> {valid, parent}, Visible(address), ControlName(address),
+// Text(address) (the localized string id) and Rect(address, x, y, w, h).
+template <class Ui>
+bool LiveUiNode(const Ui& ui, const BenchNode& expected, uintptr_t ancestor) {
+    if (!expected.address) return false;
+    if (!ui.Read(expected.address).first || !ui.Visible(expected.address)) return false;
+    if (!expected.name.empty() && ui.ControlName(expected.address) != expected.name) return false;
+    if (!expected.text.empty() && ui.Text(expected.address) != expected.text) return false;
+    float x = 0, y = 0, w = 0, h = 0;
+    if (!ui.Rect(expected.address, x, y, w, h) || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) ||
+        !std::isfinite(h) || std::abs(x - expected.x) > 2 || std::abs(y - expected.y) > 2 ||
+        std::abs(w - expected.w) > 2 || std::abs(h - expected.h) > 2) return false;
+    uintptr_t current = expected.address;
+    for (int depth = 0; current && depth < 32; ++depth) {
+        if (!ui.Visible(current)) return false;
+        if (current == ancestor) return true;
+        const auto node = ui.Read(current);
+        if (!node.first) return false;
+        current = node.second;
+    }
+    return false;
+}
+
+// The ancestor of `index` right below the list's root (the root is the node without a parent), the
+// node itself when it is that child; nullopt for the root itself or a broken chain. The item tooltip
+// lives in one such top-level subtree: once found there, later reads walk only it.
+inline std::optional<size_t> TopLevelAncestor(const std::vector<BenchNode>& nodes, size_t index) {
+    for (size_t step = 0; step < nodes.size() && index < nodes.size(); ++step) {
+        const int parent = nodes[index].parent;
+        if (parent < 0) return std::nullopt;   // the root
+        if (static_cast<size_t>(parent) >= nodes.size()) return std::nullopt;
+        if (nodes[static_cast<size_t>(parent)].parent < 0) return index;
+        index = static_cast<size_t>(parent);
+    }
+    return std::nullopt;
+}
+
+// The bench's output slot found by its shape: the slot above the middle one of three equally sized,
+// evenly spaced input slots in one row, the Reforge button below that middle slot. Two different
+// candidates are ambiguous: no target.
+inline std::optional<BenchNode> StructuralBenchOutput(const std::vector<BenchNode>& raw, const BenchNode& button) {
+    // Slot-shaped nodes above the button, one per place (the largest of a republished stack).
+    std::vector<BenchNode> slots;
+    for (const auto& node : raw) {
+        if (node.w < 28 || node.w > 240 || node.h < 28 || node.h > 320 ||
+            node.w / node.h < .4f || node.w / node.h > 1.2f || node.y + node.h >= button.CenterY())
+            continue;
+        const auto same = std::find_if(slots.begin(), slots.end(),
+            [&](const auto& other) { return SameUiPoint(other, node); });
+        if (same == slots.end()) slots.push_back(node);
+        else if (node.w * node.h > same->w * same->h) *same = node;
+    }
+    const auto similar = [](const BenchNode& a, const BenchNode& b) {
+        return std::abs(a.w - b.w) <= a.w * .2f && std::abs(a.h - b.h) <= a.h * .2f;
+    };
+    std::optional<BenchNode> found;
+    for (const auto& left : slots) {
+        for (const auto& middle : slots) {
+            for (const auto& right : slots) {
+                if (!(left.CenterX() < middle.CenterX() && middle.CenterX() < right.CenterX()) ||
+                    !similar(left, middle) || !similar(middle, right) ||
+                    std::abs(left.CenterY() - middle.CenterY()) > 10 ||
+                    std::abs(right.CenterY() - middle.CenterY()) > 10)
+                    continue;
+                const float gapLeft = middle.CenterX() - left.CenterX();
+                const float gapRight = right.CenterX() - middle.CenterX();
+                if (gapLeft < middle.w * .9f || gapLeft > middle.w * 1.8f ||
+                    std::abs(gapLeft - gapRight) > middle.w * .15f)
+                    continue;
+                for (const auto& output : slots) {
+                    if (!similar(output, middle) || output.y + output.h >= middle.y ||
+                        std::abs(output.CenterX() - middle.CenterX()) > middle.w * .3f ||
+                        std::abs(button.CenterX() - middle.CenterX()) > middle.w * .4f)
+                        continue;
+                    if (found && !SameUiPoint(*found, output)) return std::nullopt;
+                    found = output;
+                }
+            }
+        }
+    }
+    return found;
+}
+
+// The open Reforging Bench: its panel, the Reforge button and the output slot. The button and the
+// bench title are matched by the game's own text in every client language (GameText.h), the button
+// exactly, never as a substring of the title. The panel is a common ancestor of the button and a
+// title, or an ancestor of the button named like a reforge panel/bench/window or titled like the
+// bench. The output is the one descendant named like a result/output, else the structural slot.
+// Two benches at different places are ambiguous: no target, no click.
+inline std::optional<BenchTargets> DiscoverBench(const std::vector<BenchNode>& nodes, float width, float height) {
+    std::optional<BenchTargets> found;
+    for (size_t buttonIndex = 0; buttonIndex < nodes.size(); ++buttonIndex) {
+        if (!GameText::IsReforgeButtonText(nodes[buttonIndex].text)) continue;
+
+        std::vector<size_t> panels;
+        for (size_t titleIndex = 0; titleIndex < nodes.size(); ++titleIndex) {
+            if (!GameText::IsBenchTitleText(nodes[titleIndex].text)) continue;
+            const auto ancestor = LowestCommonAncestor(nodes, titleIndex, buttonIndex);
+            if (ancestor && std::find(panels.begin(), panels.end(), *ancestor) == panels.end())
+                panels.push_back(*ancestor);
+        }
+        for (size_t index = buttonIndex, steps = 0; index < nodes.size() && steps++ < nodes.size();) {
+            const auto id = ToLowerCopy(nodes[index].name + " " + nodes[index].text);
+            const bool namedLikePanel = ContainsCI(id, "reforg") &&
+                (ContainsCI(id, "panel") || ContainsCI(id, "bench") || ContainsCI(id, "window"));
+            if ((namedLikePanel || GameText::IsBenchTitleText(nodes[index].text)) &&
+                std::find(panels.begin(), panels.end(), index) == panels.end())
+                panels.push_back(index);
+            if (nodes[index].parent < 0) break;
+            index = static_cast<size_t>(nodes[index].parent);
+        }
+
+        for (const size_t panelIndex : panels) {
+            const auto& panel = nodes[panelIndex];
+            const auto& button = nodes[buttonIndex];
+            if (panel.w < 200 || panel.h < 200 || panel.x < 0 || panel.y < 0 ||
+                panel.x + panel.w > width + 1 || panel.y + panel.h > height + 1 ||
+                panel.w * panel.h >= width * height * .8f || !UiInsideExpanded(panel, button, 64) ||
+                button.w < 35 || button.w > 500 || button.h < 10 || button.h > 150)
+                continue;
+
+            std::vector<BenchNode> descendants, namedOutputs;
+            for (size_t i = 0; i < nodes.size(); ++i) {
+                if (i == panelIndex || !Descendant(nodes, i, panelIndex) ||
+                    !UiInsideExpanded(panel, nodes[i], 64) || nodes[i].w < 10 || nodes[i].h < 10)
+                    continue;
+                descendants.push_back(nodes[i]);
+                const auto name = ToLowerCopy(nodes[i].name);
+                if ((ContainsCI(name, "result") || ContainsCI(name, "output")) &&
+                    nodes[i].w <= 200 && nodes[i].h <= 200)
+                    namedOutputs.push_back(nodes[i]);
+            }
+            std::optional<BenchNode> output;
+            if (namedOutputs.empty()) output = StructuralBenchOutput(descendants, button);
+            else if (namedOutputs.size() == 1) output = namedOutputs.front();
+            if (!output || SameUiPoint(button, *output)) continue;
+
+            const BenchTargets candidate{panel, button, *output};
+            if (found && (!SameUiPoint(found->button, candidate.button) ||
+                          !SameUiPoint(found->output, candidate.output)))
+                return std::nullopt;
+            found = candidate;
+        }
+    }
+    return found;
+}
+} // namespace TabletReforge

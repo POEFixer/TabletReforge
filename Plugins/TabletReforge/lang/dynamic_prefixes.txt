@@ -1,0 +1,3 @@
+# Keys TabletReforge builds at run time: the bonus labels of src/TabletBonusCatalog.h
+# ("bonus_<Id>"; tests/LanguageTests.cpp checks that every key it builds is in en.json).
+bonus_

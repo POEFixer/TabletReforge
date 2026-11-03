@@ -1,0 +1,638 @@
+// Tablet Reforge - POEFixer plugin (SDK v6).
+// Originally created by v1sualxD (github.com/v1sualxD/TabletReforge), derived from Tablet Helper by
+// Omer Faruk ARPA (GPL-3.0); maintained by POEFixer.
+//
+// The settings tab follows the PluginUi kit (one card per topic, measured label columns, widths from
+// the available region, a tip on every control). Every text is a key of lang/en.json looked up in the
+// program language (PluginI18n); the controller's status line is a key with arguments
+// (StatusText.h), translated each time it is drawn. Log lines and the debug files stay English.
+#include "TabletReforgeController.h"   // PluginSDK.h
+#include "lang_en.generated.h"          // the embedded English: once per DLL, after PluginSDK.h
+#include "TabletStashDiscovery.h"
+#include "ReforgeDefaults.h"
+#include "../../../POEFixer/imgui/IconsFontAwesome6.h"
+#include "../../../POEFixer/imgui/imgui.h"
+#include "../../../POEFixer/plugin_sdk/PluginInfoWindow.h"
+#include "../../../POEFixer/plugin_sdk/PluginUi.h"
+#include "../lib/nlohmann/json.hpp"
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+// Plugin info: the host checks it before CreatePlugin; the publish tool reads it (literals only).
+POEFIXER_PLUGIN_INFO(
+    "TabletReforge",
+    "Tablet Reforge",
+    "1.1.1",
+    "v1sualxD, Omer Faruk ARPA, POEFixer",
+    "Runs the tablet reforge cycle: takes tablets from your stash, reforges trios at the Reforging Bench and puts the results back.")
+
+namespace TabletReforgeText {
+const char* EnglishText(const char* key) {
+    if (!key) return "";
+    // kPluginLangEn is sorted by key (tools/plugin_i18n/gen.py).
+    const auto* begin = std::begin(kPluginLangEn);
+    const auto* end = std::end(kPluginLangEn);
+    const auto* it = std::lower_bound(begin, end, key, [](const PluginSDK::I18n::Entry& e, const char* k) {
+        return std::strcmp(e.key, k) < 0;
+    });
+    return (it != end && std::strcmp(it->key, key) == 0) ? it->text : key;
+}
+} // namespace TabletReforgeText
+
+namespace {
+namespace Ui = PluginUi;
+namespace I18n = PluginSDK::I18n;
+namespace Msg = TabletReforgeText;
+using TabletHelperConfig::TypeConfig;
+
+bool ReadBool(const nlohmann::json& settings, const char* key, bool fallback) {
+    return settings.is_object() && settings.contains(key) && settings[key].is_boolean()
+        ? settings[key].get<bool>() : fallback;
+}
+
+// The "tablet stash tab name" setting: settings.json key; absent or "" = pick the tab automatically.
+constexpr const char* kTabletTabNameKey = "tablet_stash_tab_name";
+
+// Copies a UTF-8 text into a NUL-terminated buffer, cut on a character boundary.
+template <size_t N>
+void CopyUtf8(std::array<char, N>& buffer, const std::string& value) {
+    buffer.fill('\0');
+    size_t length = (std::min)(value.size(), N - 1);
+    while (length > 0 && length < value.size() &&
+           (static_cast<unsigned char>(value[length]) & 0xC0) == 0x80) --length;
+    std::memcpy(buffer.data(), value.data(), length);
+}
+
+std::string Num(long long value) { return std::to_string(value); }
+
+std::string PathToUtf8(const std::filesystem::path& path) {
+    const std::u8string text = path.u8string();
+    return std::string(text.begin(), text.end());
+}
+
+// "<icon>  <text>###<id>": a button label whose ImGui id is the same in every language.
+std::string IconLabel(const char* icon, const char* text, const char* id) {
+    return std::string(icon) + "  " + text + "###" + id;
+}
+
+// A wrapped line in the kit's warning colour (the kit's Hint only has the secondary colour).
+void WarningLine(const char* text) {
+    ImGui::PushStyleColor(ImGuiCol_Text, Ui::Colors().Warning);
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextUnformatted(text);
+    ImGui::PopTextWrapPos();
+    ImGui::PopStyleColor();
+}
+
+// The text, or its longest prefix plus "..." that fits maxWidth (UTF-8 safe).
+std::string FitWithEllipsis(const std::string& text, float maxWidth) {
+    if (ImGui::CalcTextSize(text.c_str()).x <= maxWidth) return text;
+    std::string cut = text;
+    while (!cut.empty()) {
+        size_t n = cut.size() - 1;
+        while (n > 0 && (static_cast<unsigned char>(cut[n]) & 0xC0) == 0x80) --n;
+        cut.resize(n);
+        while (!cut.empty() && cut.back() == ' ') cut.pop_back();
+        const std::string candidate = cut + "...";
+        if (ImGui::CalcTextSize(candidate.c_str()).x <= maxWidth) return candidate;
+    }
+    return "...";
+}
+
+// Stands where a slider's own number goes in a translated text (a TrF argument).
+constexpr const char* kNumberMark = "\x01";
+
+// A slider format from a translated text holding kNumberMark: the number goes where the text puts
+// it (the first mark only), a percent sign of the text stays a percent sign.
+std::string SliderFormat(const std::string& text) {
+    std::string format;
+    bool placed = false;
+    for (char c : text) {
+        if (c == '%') format += "%%";
+        else if (c == kNumberMark[0] && !placed) { format += "%d"; placed = true; }
+        else if (c != kNumberMark[0]) format.push_back(c);
+    }
+    return format;
+}
+
+// A search for a mod: its shown name, its English name or its id contains the folded needle.
+bool ModMatches(const std::string& needle, const char* shown, const TabletHelper::Bonus& bonus) {
+    using TabletReforge::GameText::FoldCase;
+    if (needle.empty()) return true;
+    return FoldCase(shown).find(needle) != std::string::npos ||
+        FoldCase(Msg::EnglishText(bonus.LabelKey.c_str())).find(needle) != std::string::npos ||
+        FoldCase(bonus.Id).find(needle) != std::string::npos;
+}
+
+} // namespace
+
+class TabletReforgePlugin : public PluginSDK::Plugin {
+    using Clock = std::chrono::steady_clock;
+    TabletReforge::TabletReforgeController controller_;
+    bool running_ = false;
+    bool loaded_ = false;       // config/settings.json read (OnEnable, or the settings tab first)
+    int executionSpeed_ = 15;
+    int minimumUses_ = 1;
+    std::vector<TypeConfig> types_ = TabletReforgeDefaults::NewInstallTypes();
+    std::string bonusSearch_;
+    std::array<char, 128> tabletTabName_{};   // "" = automatic (GameText::SelectTabletStashTab)
+    // The in-game status window: while a cycle runs and kStatusLingerMs after it ends.
+    bool statusEverActive_ = false;
+    Clock::time_point statusLastActive_{};
+    // A settings change waiting for its debounced write (TabletReforgeGuards::SettingsSaveDue).
+    bool settingsDirty_ = false;
+    Clock::time_point settingsChangedAt_{};
+    // The SDK call a refused Start found missing, logged once per refusal reason.
+    const char* loggedMissingCapability_ = nullptr;
+
+    uint8_t RarityMask() const { return 6; }
+
+    // A new install (no settings file) selects no category: Start then asks for one.
+    void LoadSettings() {
+        loaded_ = true;
+        executionSpeed_ = 15;
+        minimumUses_ = 1;
+        types_ = TabletReforgeDefaults::NewInstallTypes();
+        tabletTabName_.fill('\0');
+        try {
+            std::ifstream file(DirectoryPath() / "config" / "settings.json");
+            if (file) {
+                const auto settings = nlohmann::json::parse(file, nullptr, false);
+                if (settings.is_object()) {
+                    if (settings.contains("execution_speed") && settings["execution_speed"].is_number_integer())
+                        executionSpeed_ = std::clamp(settings["execution_speed"].get<int>(), 0, 50);
+
+                    if (settings.contains("minimum_uses") && settings["minimum_uses"].is_number_integer())
+                        minimumUses_ = std::clamp(settings["minimum_uses"].get<int>(), 1, 10);
+                    if (settings.contains(kTabletTabNameKey) && settings[kTabletTabNameKey].is_string())
+                        CopyUtf8(tabletTabName_, settings[kTabletTabNameKey].get<std::string>());
+                    if (settings.contains("categories") && settings["categories"].is_object()) {
+                        for (auto& type : types_)
+                            type.enabled = ReadBool(settings["categories"], type.key.c_str(), type.enabled);
+                    }
+                    if (settings.contains("type_filters"))
+                        TabletHelperConfig::ApplyTypeOverrides(types_, settings["type_filters"]);
+                }
+            }
+        } catch (...) { ctx()->Log.Warn("TabletReforge: could not read settings; defaults are active."); }
+        for (auto& type : types_)
+            if (type.key != TabletHelper::TypeKeys::Global) type.minUsesLeft = minimumUses_;
+    }
+
+    TypeConfig* FindType(const char* key) {
+        const auto type = std::find_if(types_.begin(), types_.end(), [&](const auto& entry) { return entry.key == key; });
+        return type == types_.end() ? nullptr : &*type;
+    }
+
+    // A control changed a setting: written once the controls rest (PumpSettingsSave), not on every
+    // frame of a drag or every click of a row of boxes.
+    void MarkSettingsChanged() {
+        settingsDirty_ = true;
+        settingsChangedAt_ = Clock::now();
+    }
+    void PumpSettingsSave() {
+        const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - settingsChangedAt_).count();
+        if (TabletReforgeGuards::SettingsSaveDue(settingsDirty_, since)) SaveSettings();
+    }
+
+    // Categories, withdrawal settings: fixed while a cycle runs (it copied them at Start).
+    bool SettingsLocked() const { return controller_.Busy() || controller_.StashCycleActive(); }
+
+    void StartCycle() {
+        const auto timing = TabletReforgeDefaults::TimingForSpeed(executionSpeed_);
+        controller_.RequestStashCycle(ctx(), types_, RarityMask(), timing.transferDelayMs, timing.inputPulseMs,
+            std::string(tabletTabName_.data()));
+        // A host too old for the cycle: the status line names the version; the log names the call.
+        const char* missing = controller_.MissingHostCapability();
+        if (missing && missing != loggedMissingCapability_)
+            ctx()->Log.Warn((std::string("TabletReforge: this POEFixer lacks ") + missing +
+                "; the cycle needs POEFixer " + std::to_string(TabletReforgeGuards::kRequiredHostVersion) +
+                " or newer.").c_str());
+        loggedMissingCapability_ = missing;
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Automatic cycle: the Start button, the status line, the whole-bag return warning
+    // -------------------------------------------------------------------------------------------
+    void DrawCycleCard() {
+        Ui::BeginCard("##cycle");
+        Ui::Heading(ICON_FA_ROTATE, I18n::Tr("cycle_title"), I18n::Tr("cycle_help"));
+
+        const bool busy = controller_.Busy();
+        const float em = ImGui::GetFontSize();
+        const float avail = ImGui::GetContentRegionAvail().x;
+        // The icon goes when the label would not fit the card (a long translation, a large font).
+        std::string startLabel = IconLabel(ICON_FA_PLAY, I18n::Tr("cycle_start"), "start");
+        if (Ui::ButtonWidth(startLabel.c_str()) > avail) startLabel = std::string(I18n::Tr("cycle_start")) + "###start";
+        const float width = (std::min)(avail, (std::max)(Ui::ButtonWidth(startLabel.c_str()) + em * 2.0f, em * 14.0f));
+        ImGui::BeginDisabled(!running_ || busy);
+        if (ImGui::Button(startLabel.c_str(), ImVec2(width, ImGui::GetFrameHeight() * 1.5f))) StartCycle();
+        ImGui::EndDisabled();
+        Ui::Tip(running_ ? I18n::Tr("cycle_start_tip") : I18n::Tr("cycle_not_enabled"));
+        if (!running_) Ui::Hint(I18n::Tr("cycle_not_enabled"));
+
+        ImGui::Spacing();
+        if (busy) Ui::StatusPill(I18n::Tr("cycle_running"), ImGui::ColorConvertFloat4ToU32(Ui::Colors().Accent));
+        // A Stop reason reads in the warning colour; progress and results in the normal one.
+        const auto& status = controller_.Status();
+        const bool stopped = status.key && std::strncmp(status.key, "stop_", 5) == 0;
+        const std::string statusText = Msg::Render(status, I18n::Tr);
+        if (stopped) WarningLine(statusText.c_str());
+        else {
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextUnformatted(statusText.c_str());
+            ImGui::PopTextWrapPos();
+        }
+
+        ImGui::Spacing();
+        WarningLine((std::string(ICON_FA_TRIANGLE_EXCLAMATION) + "  " + I18n::Tr("cycle_return_warning")).c_str());
+        Ui::Hint(I18n::Tr("cycle_bag_tablets_note"));
+        Ui::Hint(I18n::Tr("cycle_hint"));
+        Ui::EndCard();
+        ImGui::Spacing();
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Categories: the eight tablet categories in the order of the stash's Tablets subtab
+    // -------------------------------------------------------------------------------------------
+    void DrawCategoriesCard() {
+        Ui::BeginCard("##categories");
+        Ui::Heading(ICON_FA_LAYER_GROUP, I18n::Tr("categories_title"), I18n::Tr("categories_help"));
+        const ImGuiStyle& style = ImGui::GetStyle();
+        float labelWidth = 0.0f;
+        for (const auto* category : TabletReforge::StashCategoryOrder)
+            labelWidth = (std::max)(labelWidth, ImGui::CalcTextSize(I18n::Tr(TabletHelper::TypeShortKey(category))).x);
+        const float cellWidth = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + labelWidth + style.ItemSpacing.x * 2.0f;
+        const int columns = std::clamp(static_cast<int>(ImGui::GetContentRegionAvail().x / cellWidth), 1, 4);
+
+        bool any = false;
+        ImGui::BeginDisabled(SettingsLocked());
+        if (ImGui::BeginTable("##categoryGrid", columns, ImGuiTableFlags_SizingStretchSame)) {
+            for (const auto* category : TabletReforge::StashCategoryOrder) {
+                ImGui::TableNextColumn();
+                TypeConfig* type = FindType(category);
+                if (!type) continue;
+                if (Ui::Check(I18n::Tr(TabletHelper::TypeShortKey(category)), category, &type->enabled,
+                              I18n::Tr("categories_check_tip")))
+                    MarkSettingsChanged();
+                any = any || type->enabled;
+            }
+            ImGui::EndTable();
+        }
+        ImGui::EndDisabled();
+        if (!any) WarningLine(I18n::Tr("categories_none"));
+        Ui::EndCard();
+        ImGui::Spacing();
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Withdrawal: minimum uses, transfer speed, the tablet stash tab
+    // -------------------------------------------------------------------------------------------
+    void DrawWithdrawalCard() {
+        Ui::BeginCard("##withdrawal");
+        Ui::Heading(ICON_FA_BOX_OPEN, I18n::Tr("withdrawal_title"), I18n::Tr("withdrawal_help"));
+        const char* usesLabel = I18n::Tr("withdrawal_min_uses");
+        const char* speedLabel = I18n::Tr("withdrawal_speed");
+        const char* tabLabel = I18n::Tr("withdrawal_tab_name");
+        const Ui::LabelColumn col({usesLabel, speedLabel, tabLabel});
+        ImGui::BeginDisabled(SettingsLocked());
+
+        col.Row(usesLabel);
+        if (ImGui::SliderInt("###minUses", &minimumUses_, 1, 10, "%d", ImGuiSliderFlags_AlwaysClamp)) {
+            for (auto& type : types_)
+                if (type.key != TabletHelper::TypeKeys::Global) type.minUsesLeft = minimumUses_;
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) MarkSettingsChanged();
+        Ui::Tip(I18n::Tr("withdrawal_min_uses_tip"));
+
+        col.Row(speedLabel);
+        ImGui::SliderInt("###speed", &executionSpeed_, 0, 50, "%d", ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::IsItemDeactivatedAfterEdit()) MarkSettingsChanged();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort)) {
+            const auto timing = TabletReforgeDefaults::TimingForSpeed(executionSpeed_);
+            const int delay = TabletReforge::TabletReforgeController::EffectiveTransferDelayMs(timing.transferDelayMs);
+            const int pulse = std::clamp(timing.inputPulseMs, 12, 40);
+            Ui::Tip(I18n::TrF("withdrawal_speed_tip", { { "delay", Num(delay) }, { "pulse", Num(pulse) } }).c_str());
+        }
+        Ui::Hint(I18n::Tr("withdrawal_speed_hint"));
+
+        col.Row(tabLabel);
+        ImGui::InputTextWithHint("###tabName", I18n::Tr("withdrawal_tab_name_hint"), tabletTabName_.data(),
+                                 tabletTabName_.size());
+        if (ImGui::IsItemDeactivatedAfterEdit()) MarkSettingsChanged();
+        Ui::Tip(I18n::Tr("withdrawal_tab_name_tip"));
+        Ui::Hint(I18n::Tr("withdrawal_tab_name_auto"));
+
+        ImGui::EndDisabled();
+        Ui::EndCard();
+        ImGui::Spacing();
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Keep filters: per category, the mods whose tablets stay in the stash
+    // -------------------------------------------------------------------------------------------
+    void DrawKeepFiltersCard() {
+        Ui::BeginCard("##keep");
+        Ui::Heading(ICON_FA_FILTER, I18n::Tr("keep_title"), I18n::Tr("keep_help"));
+        Ui::Hint(I18n::Tr("keep_hint"));
+        ImGui::BeginDisabled(controller_.StashCycleActive());
+
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const float searchWidth = (std::min)(ImGui::GetContentRegionAvail().x, ImGui::GetFontSize() * 24.0f);
+        // The long hint names what the search finds; in a narrow field (a long translation, a large
+        // font) the short one, never a hint cut inside the field (the tip says it in full).
+        const char* searchHint = I18n::Tr("keep_search_hint");
+        if (ImGui::CalcTextSize(searchHint).x + style.FramePadding.x * 2.0f > searchWidth)
+            searchHint = I18n::Tr("keep_search_hint_short");
+        ImGui::SetNextItemWidth(searchWidth);
+        Ui::InputString("###search", searchHint, bonusSearch_);
+        Ui::Tip(I18n::Tr("keep_search_tip"));
+        const std::string needle = TabletReforge::GameText::FoldCase(TabletReforge::GameText::TrimSpaces(bonusSearch_));
+
+        for (const auto* category : TabletReforge::StashCategoryOrder) {
+            TypeConfig* type = FindType(category);
+            if (!type) continue;
+            const std::string count = Num(static_cast<long long>(type->selectedBonusIds.size()));
+            // Only the category name is shortened when the row is too narrow: the count of kept mods
+            // always shows.
+            const float headerWidth = ImGui::GetContentRegionAvail().x - ImGui::GetTreeNodeToLabelSpacing();
+            const float restWidth = ImGui::CalcTextSize(
+                I18n::TrF("keep_header", { { "type", "" }, { "count", count } }).c_str()).x;
+            const std::string typeName = FitWithEllipsis(I18n::Tr(TabletHelper::TypeNameKey(category)),
+                (std::max)(0.0f, headerWidth - restWidth));
+            const std::string header = I18n::TrF("keep_header", { { "type", typeName }, { "count", count } });
+            const bool open = Ui::Disclosure(header.c_str(), category);
+            Ui::Tip(I18n::TrF("keep_header_tip", { { "count", count } }).c_str());
+            // Saved keep mods this version's list does not know (saved by another plugin version whose
+            // list named them otherwise, a copied file): they count as present (ReforgeInputs.h), so this
+            // category's tablets may stay in the stash; they cannot be shown or unticked, only removed here.
+            const size_t unknown = TabletReforge::UnknownKeepIds(*type, type->key);
+            if (unknown > 0) {
+                ImGui::PushID(category);
+                WarningLine(I18n::TrF("keep_unknown", { { "count", Num(static_cast<long long>(unknown)) } }).c_str());
+                // The whole label with its icon, else without the icon, else the short one (the tip says
+                // it in full): never a button cut at the card's edge.
+                const float room = ImGui::GetContentRegionAvail().x;
+                std::string removeLabel = IconLabel(ICON_FA_TRASH_CAN, I18n::Tr("keep_unknown_remove"), "removeUnknown");
+                if (Ui::ButtonWidth(removeLabel.c_str()) > room)
+                    removeLabel = std::string(I18n::Tr("keep_unknown_remove")) + "###removeUnknown";
+                if (Ui::ButtonWidth(removeLabel.c_str()) > room)
+                    removeLabel = IconLabel(ICON_FA_TRASH_CAN, I18n::Tr("keep_unknown_remove_short"), "removeUnknown");
+                if (Ui::SubtleButton(removeLabel.c_str())) {
+                    const auto isUnknown = [&](const std::string& id) { return !TabletHelper::FindBonus(type->key, id); };
+                    std::vector<std::string> removed;
+                    for (const auto& id : type->selectedBonusIds) if (isUnknown(id)) removed.push_back(id);
+                    std::erase_if(type->selectedBonusIds, isUnknown);
+                    std::erase_if(type->requiredBonusIds, isUnknown);
+                    for (const auto& id : removed) type->valueFilters.erase(id);
+                    MarkSettingsChanged();
+                }
+                Ui::Tip(I18n::Tr("keep_unknown_remove_tip"));
+                ImGui::PopID();
+            }
+            if (!open) continue;
+            ImGui::PushID(category);
+            ImGui::Indent();
+            if (type->selectedBonusIds.empty()) {
+                Ui::Hint(I18n::Tr("keep_none"));
+            } else {
+                const int selected = static_cast<int>(type->selectedBonusIds.size());
+                const int maxMatched = (std::min)(TabletHelperConfig::kMinMatchedMax, selected);
+                int minMatched = std::clamp(type->minMatchedBonuses, 1, maxMatched);
+                const char* minLabel = I18n::Tr("keep_min_matched");
+                const Ui::LabelColumn col({minLabel});
+                col.Row(minLabel);
+                const std::string format = SliderFormat(
+                    I18n::TrF("keep_min_matched_format", { { "value", kNumberMark }, { "total", Num(selected) } }));
+                if (ImGui::SliderInt("###minMatched", &minMatched, 1, maxMatched, format.c_str(),
+                                     ImGuiSliderFlags_AlwaysClamp))
+                    type->minMatchedBonuses = minMatched;
+                if (ImGui::IsItemDeactivatedAfterEdit()) MarkSettingsChanged();
+                Ui::Tip(I18n::Tr("keep_min_matched_tip"));
+            }
+
+            // By category (common, mechanic-specific, unique), the catalog's order within one.
+            const auto& bonuses = TabletHelper::GetBonusesFor(type->key);
+            std::vector<const TabletHelper::Bonus*> ordered;
+            ordered.reserve(bonuses.size());
+            for (const auto& bonus : bonuses) ordered.push_back(&bonus);
+            std::stable_sort(ordered.begin(), ordered.end(), [](const auto* a, const auto* b) {
+                return a->CategoryRank < b->CategoryRank;
+            });
+            int lastRank = -1;
+            int shown = 0;
+            for (const auto* bonus : ordered) {
+                const char* label = I18n::Tr(bonus->LabelKey.c_str());
+                if (!ModMatches(needle, label, *bonus)) continue;
+                if (bonus->CategoryRank != lastRank) {
+                    lastRank = bonus->CategoryRank;
+                    ImGui::PushStyleColor(ImGuiCol_Text, Ui::Colors().Accent);
+                    ImGui::TextUnformatted(I18n::Tr(bonus->CategoryKey));
+                    ImGui::PopStyleColor();
+                }
+                bool selected = std::find(type->selectedBonusIds.begin(), type->selectedBonusIds.end(), bonus->Id) !=
+                    type->selectedBonusIds.end();
+                // The whole name, wrapped to the card beside its box (many names share a long
+                // beginning, so a shortened one would not tell them apart); a click on it toggles too.
+                ImGui::PushID(bonus->Id.c_str());
+                bool toggled = ImGui::Checkbox("##keep", &selected);
+                const bool boxHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort);
+                ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
+                ImGui::AlignTextToFramePadding();
+                ImGui::PushTextWrapPos(0.0f);
+                ImGui::TextUnformatted(label);
+                ImGui::PopTextWrapPos();
+                if (ImGui::IsItemClicked()) {   // never while disabled: a disabled item is not hovered
+                    selected = !selected;
+                    toggled = true;
+                }
+                const bool hovered = boxHovered ||
+                    ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort);
+                ImGui::PopID();
+                if (toggled) {
+                    if (selected) type->selectedBonusIds.push_back(bonus->Id);
+                    else {
+                        type->selectedBonusIds.erase(std::remove(type->selectedBonusIds.begin(), type->selectedBonusIds.end(), bonus->Id), type->selectedBonusIds.end());
+                        type->requiredBonusIds.erase(std::remove(type->requiredBonusIds.begin(), type->requiredBonusIds.end(), bonus->Id), type->requiredBonusIds.end());
+                        type->valueFilters.erase(bonus->Id);
+                    }
+                    MarkSettingsChanged();
+                }
+                if (hovered) {   // the box or the name: the mod id (the name is shown whole)
+                    ImGui::BeginTooltip();
+                    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30.0f);
+                    ImGui::TextUnformatted(I18n::TrF("bonuses_mod_id", { { "id", bonus->Id } }).c_str());
+                    ImGui::PopTextWrapPos();
+                    ImGui::EndTooltip();
+                }
+                ++shown;
+            }
+            if (shown == 0) Ui::Hint(I18n::Tr("keep_no_match"));
+            ImGui::Unindent();
+            ImGui::PopID();
+        }
+        ImGui::EndDisabled();
+        Ui::EndCard();
+        ImGui::Spacing();
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Diagnostics: the live debug recording
+    // -------------------------------------------------------------------------------------------
+    void DrawDiagnostics() {
+        if (Ui::BeginDiagnostics(I18n::Tr("diag_tip"))) {
+            Ui::Hint(I18n::Tr("diag_hint"));
+            ImGui::Spacing();
+            const std::string sampleMs = Num(TabletReforge::TabletReforgeController::kDebugSampleMs);
+            if (!controller_.DebugCaptureActive()) {
+                // Samples are taken while the plugin runs (its overlay tick).
+                ImGui::BeginDisabled(!running_);
+                if (Ui::SubtleButton(IconLabel(ICON_FA_CIRCLE_DOT, I18n::Tr("diag_start"), "debugStart").c_str()))
+                    controller_.StartDebugCapture(DirectoryPath());
+                ImGui::EndDisabled();
+                Ui::Tip(running_ ? I18n::TrF("diag_start_tip", { { "ms", sampleMs } }).c_str() : I18n::Tr("diag_not_enabled"));
+            } else {
+                if (Ui::SubtleButton(IconLabel(ICON_FA_STOP, I18n::Tr("diag_stop"), "debugStop").c_str()))
+                    controller_.StopDebugCapture();
+                Ui::Tip(I18n::Tr("diag_stop_tip"));
+                ImGui::SameLine();
+                Ui::StatusPill(I18n::Tr("diag_recording"), ImGui::ColorConvertFloat4ToU32(Ui::Colors().Success));
+            }
+            const std::string path = PathToUtf8(DirectoryPath() / "config" / "tablet-reforge-live-debug.txt");
+            Ui::Hint(I18n::TrF("diag_file", { { "path", path }, { "ms", sampleMs } }).c_str());
+            Ui::EndDiagnostics();
+        }
+        ImGui::Spacing();
+    }
+
+public:
+    const char* GetName() const override { return "Tablet Reforge"; }
+    bool WantsOverlay() const override { return true; }
+
+    // A change still waiting for its debounced write is written before the plugin goes away (the
+    // host's autosave skips a disabled plugin, and an unload or a quit may follow at once).
+    ~TabletReforgePlugin() override {
+        if (settingsDirty_) SaveSettings();
+    }
+
+    void OnEnable(bool) override {
+        if (!HostCompatible()) return;
+        // The file is read once; a change made in the tab while the plugin was disabled (still
+        // waiting for its write) is written, never replaced by the file's older values.
+        if (!loaded_) LoadSettings();
+        else if (settingsDirty_) SaveSettings();
+        controller_.Reset(ctx(), false);
+        running_ = true;
+    }
+
+    void OnDisable() override {
+        running_ = false;
+        controller_.Reset(ctx(), true);
+        if (settingsDirty_) SaveSettings();   // the host saves before OnDisable too; nothing is lost
+    }
+
+    void SaveSettings() override {
+        // Never write before the file was read: the defaults would replace the user's choices.
+        if (!loaded_) return;
+        settingsDirty_ = false;
+        try {
+            const auto directory = DirectoryPath() / "config";
+            std::filesystem::create_directories(directory);
+            const auto temporary = directory / "settings.json.tmp";
+            const auto destination = directory / "settings.json";
+            std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+            nlohmann::json settings{
+                {"execution_speed", executionSpeed_},
+                {"minimum_uses", minimumUses_},
+                {kTabletTabNameKey, std::string(tabletTabName_.data())}
+            };
+            settings["categories"] = nlohmann::json::object();
+            for (const auto& type : types_)
+                if (type.key != TabletHelper::TypeKeys::Global)
+                    settings["categories"][type.key] = type.enabled;
+            settings["type_filters"] = TabletHelperConfig::SerializeTypes(types_);
+            file << settings.dump(2);
+            file.flush();
+            if (!file.good()) throw std::runtime_error("Settings write failed");
+            file.close();
+            if (!::MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                throw std::runtime_error("Settings replacement failed");
+        } catch (...) { ctx()->Log.Warn("TabletReforge: could not save settings."); }
+    }
+
+    void DrawSettings() override {
+        if (!ctx()->ImGuiContext) return;   // incompatible host: no ImGui context to draw into
+        ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
+        if (!HostCompatible()) {
+            Ui::Hint(I18n::Tr("settings_incompatible"));
+            return;
+        }
+        // Drawn whenever the plugin is loaded; the settings file is read before anything is shown.
+        if (!loaded_) LoadSettings();
+        PumpSettingsSave();
+        ImGui::PushID("TabletReforge");
+        ImGui::Spacing();
+        DrawCycleCard();
+        const bool twoColumns = Ui::WideEnoughForTwoColumns() &&
+            ImGui::BeginTable("##layout", 2, ImGuiTableFlags_SizingStretchSame);
+        if (twoColumns) {
+            ImGui::TableNextColumn();
+            DrawCategoriesCard();
+            ImGui::TableNextColumn();
+            DrawWithdrawalCard();
+            ImGui::EndTable();
+        } else {
+            DrawCategoriesCard();
+            DrawWithdrawalCard();
+        }
+        DrawKeepFiltersCard();
+        DrawDiagnostics();
+        ImGui::Spacing();
+        Ui::Hint("Originally created by v1sualxD, based on Tablet Helper by Omer Faruk ARPA. Maintained by POEFixer. GPL-3.0.");
+        ImGui::Spacing();
+        ImGui::PopID();
+    }
+
+    void DrawUI() override {
+        if (!running_ || !ctx()->ImGuiContext) return;
+        ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
+        controller_.Tick(ctx(), DirectoryPath());
+        PumpSettingsSave();
+
+        // The status window shows only while a cycle runs and for a few seconds after it ends
+        // (no extra UI over the game while playing). It never takes the mouse while the cycle
+        // drives input, so it cannot catch one of the cycle's own clicks.
+        const auto now = Clock::now();
+        const bool cycleActive = controller_.Busy() || controller_.StashCycleActive();
+        if (cycleActive) { statusEverActive_ = true; statusLastActive_ = now; }
+        const auto sinceActive = std::chrono::duration_cast<std::chrono::milliseconds>(now - statusLastActive_).count();
+        if (!TabletReforgeGuards::StatusWindowVisible(cycleActive, statusEverActive_, sinceActive)) return;
+        if (!ctx()->Game.IsInGame() || !ctx()->Game.IsForeground()) return;
+
+        PluginSDK::InfoWindowOptions o;
+        o.id = "status";
+        o.title = nullptr;
+        o.flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                  ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings;
+        if (cycleActive) o.flags |= ImGuiWindowFlags_NoMouseInputs;
+        o.defaultPos = ImVec2(12.0f, 12.0f);
+        PluginSDK::InfoWindow window(ctx()->Overlay, o);
+        if (!window) return;
+        // A long line (most translations are longer than English) wraps instead of widening
+        // the window across the game.
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30.0f);
+        ImGui::TextUnformatted(Msg::Render(controller_.Status(), I18n::Tr).c_str());
+        ImGui::PopTextWrapPos();
+        if (controller_.Busy()) ImGui::TextUnformatted(I18n::Tr("overlay_esc_stop"));
+    }
+};
+
+extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new TabletReforgePlugin(); }
+extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* plugin) { delete plugin; }

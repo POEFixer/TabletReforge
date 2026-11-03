@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="Source">
+      <UniqueIdentifier>{430FD53D-5C2E-4F61-A8CF-33DDFCBF614E}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="SDK">
+      <UniqueIdentifier>{6327A8E3-034B-4797-B8D6-F2F8BC22509C}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="ImGui">
+      <UniqueIdentifier>{8BF85F91-E421-41EC-AB2A-6FEE8C850DD0}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="lib">
+      <UniqueIdentifier>{F3B9621B-EAFE-43F6-8857-884E3E0E77B3}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="src\TabletReforge.cpp"><Filter>Source</Filter></ClCompile>
+    <ClCompile Include="..\..\POEFixer\imgui\imgui.cpp"><Filter>ImGui</Filter></ClCompile>
+    <ClCompile Include="..\..\POEFixer\imgui\imgui_draw.cpp"><Filter>ImGui</Filter></ClCompile>
+    <ClCompile Include="..\..\POEFixer\imgui\imgui_tables.cpp"><Filter>ImGui</Filter></ClCompile>
+    <ClCompile Include="..\..\POEFixer\imgui\imgui_widgets.cpp"><Filter>ImGui</Filter></ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\GameText.generated.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\GameText.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\CycleGuards.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\InventoryContents.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\ItemRects.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\ReforgeDefaults.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\ReforgeInputs.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\ReforgePlan.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\ReforgeUiDiscovery.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\Settings.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\StatusText.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\TabletBonusCatalog.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\TabletEligibility.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\TabletIdentity.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\TabletMatch.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\TabletReforgeController.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\TabletModIds.generated.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\TabletScanner.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\TabletStashDiscovery.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\TabletTypes.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\TooltipCheck.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\lang_en.generated.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="lib\nlohmann\json.hpp"><Filter>lib</Filter></ClInclude>
+    <ClInclude Include="..\..\POEFixer\plugin_sdk\PluginAbi.h"><Filter>SDK</Filter></ClInclude>
+    <ClInclude Include="..\..\POEFixer\plugin_sdk\PluginInfoWindow.h"><Filter>SDK</Filter></ClInclude>
+    <ClInclude Include="..\..\POEFixer\plugin_sdk\PluginSDK.h"><Filter>SDK</Filter></ClInclude>
+    <ClInclude Include="..\..\POEFixer\plugin_sdk\PluginUi.h"><Filter>SDK</Filter></ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="README.md" />
+    <None Include="CHANGELOG.md" />
+    <None Include="LICENSE" />
+  </ItemGroup>
+</Project>
