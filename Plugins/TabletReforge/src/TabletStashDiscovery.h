@@ -29,6 +29,9 @@ struct TabletStashTargets {
     std::vector<BenchNode> pages;
     std::vector<TabletStashSlot> occupiedSlots;
     float cellSize = 0;
+    // The element holding the Tablets subtab button (the Fragment tab's subtab row): with the pages area,
+    // what identifies this pane while the host cannot tell the shown tab (TabletTabSelection).
+    uintptr_t subtabRow = 0;
 };
 
 enum class TabletStashPageMatchState { Matched, Empty, Missing, Ambiguous };
@@ -176,11 +179,147 @@ inline bool TabletsPaneShown(const std::vector<BenchNode>& nodes) {
     return false;
 }
 
+// A control's rectangle (client px) the host names, such as a stash tab button.
+struct UiRect {
+    float x = 0, y = 0, w = 0, h = 0;
+};
+// The node's centre lies inside the rect (a walked control and the host's rect of the same control share
+// it; a control that only touches the rect, such as the subtab next to a tab list, does not).
+inline bool NodeCentreInRect(const BenchNode& node, const UiRect& rect) {
+    if (!(rect.w > 0) || !(rect.h > 0) || !(node.w > 0) || !(node.h > 0)) return false;
+    const float cx = node.CenterX(), cy = node.CenterY();
+    return cx >= rect.x && cx < rect.x + rect.w && cy >= rect.y && cy < rect.y + rect.h;
+}
+// The stash tab buttons and tab list entries the host reports on screen (and its tab list toggle): a
+// walked control on one of them is never taken for a subtab of the Fragment tab (a user may name tabs
+// "Tablets" or "Fragments"). A rect the host reports off screen (the entry of a collapsed tab list) is no
+// drawn control, so it never hides one.
+inline std::vector<UiRect> StashTabButtonsOnScreen(const PluginSDK::StashTabList& tabs) {
+    std::vector<UiRect> rects;
+    for (const auto& tab : tabs.Tabs)
+        if (tab.OnScreen) rects.push_back({tab.X, tab.Y, tab.W, tab.H});
+    if (tabs.Toggle.OnScreen) rects.push_back({tabs.Toggle.X, tabs.Toggle.Y, tabs.Toggle.W, tabs.Toggle.H});
+    return rects;
+}
+// The node is one of the stash tab buttons or tab list entries the host reports (a user may name a stash
+// tab like a subtab of the Fragment tab).
+inline bool OnStashTabButton(const BenchNode& node, const std::vector<UiRect>& stashTabButtons) {
+    return std::any_of(stashTabButtons.begin(), stashTabButtons.end(),
+                       [&](const UiRect& tab) { return NodeCentreInRect(node, tab); });
+}
+// The buttons of a subtab row labelled with a game text `isLabel` accepts: the parent of such a label, of a
+// subtab button's size, on no stash tab button the host reports (indices into `nodes`).
+inline std::vector<size_t> LabelledSubtabButtons(const std::vector<BenchNode>& nodes,
+                                                 const std::vector<UiRect>& stashTabButtons,
+                                                 bool (*isLabel)(std::string_view)) {
+    std::vector<size_t> buttons;
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        const int parent = nodes[i].parent;
+        if (parent < 0 || static_cast<size_t>(parent) >= nodes.size() || !isLabel(nodes[i].text)) continue;
+        const auto& button = nodes[static_cast<size_t>(parent)];
+        if (!(button.w > 70) || !(button.h > 22) || button.w > 600 || button.h > 120) continue;
+        if (OnStashTabButton(button, stashTabButtons)) continue;
+        buttons.push_back(static_cast<size_t>(parent));
+    }
+    return buttons;
+}
+// The button `t` has one of `others` beside it in its row: the same height, centred on the same line,
+// next to it (not over it) and within four button widths.
+inline bool BesideSubtab(const std::vector<BenchNode>& nodes, size_t t, const std::vector<size_t>& others) {
+    const auto& tab = nodes[t];
+    return std::any_of(others.begin(), others.end(), [&](size_t f) {
+        const auto& other = nodes[f];
+        return f != t &&
+            std::abs(other.CenterY() - tab.CenterY()) <= (std::max)(3.f, tab.h * .25f) &&
+            std::abs(other.h - tab.h) <= (std::max)(3.f, tab.h * .2f) &&
+            (other.x >= tab.x + tab.w - 1 || tab.x >= other.x + other.w - 1) &&
+            std::abs(other.CenterX() - tab.CenterX()) <= (std::max)(tab.w, other.w) * 4.f;
+    });
+}
+
+// One of the user's stash tabs is named like the Tablets subtab (any client language the plugin matches).
+// The host reports one rect per tab (the tab list's entry when it is on screen, else the tab bar's button),
+// so that tab's other button can be drawn without being reported: a lone "Tablets" control is then no
+// proof of the subtab (FindShownTabletsSubtab).
+inline bool StashTabNamedLikeTabletsSubtab(const PluginSDK::StashTabList& tabs) {
+    return std::any_of(tabs.Tabs.begin(), tabs.Tabs.end(),
+                       [](const PluginSDK::StashTab& tab) { return GameText::IsTabletsSubtabText(tab.Name); });
+}
+
+// How DiscoverTabletStash picks the shown pane's Tablets subtab. The host tells the shown tab (its 1 or
+// 0): no StrictSubtabPick, the pick is the original one (LastTabletsLabelButton). The host cannot tell
+// (-1): FindShownTabletsSubtab with the host's on-screen tab rects and whether a tab is named like the
+// subtab (StashTabNamedLikeTabletsSubtab).
+struct StrictSubtabPick {
+    std::vector<UiRect> stashTabButtons;
+    bool tabNamedLikeSubtab = false;
+};
+
+// The original pick: the parent of the LAST label whose text IS the game's localized Tablets subtab text,
+// wider than 70 and taller than 22 px and centred above `aboveY` (index into `nodes`).
+inline std::optional<size_t> LastTabletsLabelButton(const std::vector<BenchNode>& nodes, float aboveY) {
+    std::optional<size_t> found;
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        const int parent = nodes[i].parent;
+        if (parent < 0 || static_cast<size_t>(parent) >= nodes.size() || !GameText::IsTabletsSubtabText(nodes[i].text))
+            continue;
+        const auto& button = nodes[static_cast<size_t>(parent)];
+        if (button.w > 70 && button.h > 22 && button.CenterY() < aboveY) found = static_cast<size_t>(parent);
+    }
+    return found;
+}
+
+// The strict pick (the host unable to tell the shown tab): the Tablets subtab button of a shown Tablets
+// pane, the parent of a label whose text IS the game's localized Tablets subtab text (any client
+// language), wider than 70 and taller than 22 px, centred above `aboveY` (two cells above the grid), and
+// never on a stash tab button or tab list entry the host reports (`stashTabButtons`). One button per place
+// (the last one walked). One place is the subtab, unless `requireSubtabRow` (a user's tab is named like
+// it: StashTabNamedLikeTabletsSubtab), when it must lie in the subtab row too. Of several places, the ones
+// in the subtab row (a Fragments subtab beside it, BesideSubtab) count, and the lowest of those wins (the
+// stash's own tab buttons lie above that row); several without a Fragments subtab beside any, or two
+// lowest at one height, are ambiguous: none. Index into `nodes`.
+inline std::optional<size_t> FindShownTabletsSubtab(const std::vector<BenchNode>& nodes,
+                                                    const std::vector<UiRect>& stashTabButtons, float aboveY,
+                                                    bool requireSubtabRow = false) {
+    std::vector<size_t> places;
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        const int parent = nodes[i].parent;
+        if (parent < 0 || static_cast<size_t>(parent) >= nodes.size() || !GameText::IsTabletsSubtabText(nodes[i].text))
+            continue;
+        const auto& button = nodes[static_cast<size_t>(parent)];
+        if (!(button.w > 70 && button.h > 22 && button.CenterY() < aboveY)) continue;
+        if (OnStashTabButton(button, stashTabButtons)) continue;
+        const auto same = std::find_if(places.begin(), places.end(),
+                                       [&](size_t place) { return SameControl(nodes[place], button); });
+        if (same == places.end()) places.push_back(static_cast<size_t>(parent));
+        else *same = static_cast<size_t>(parent);
+    }
+    if (places.empty()) return std::nullopt;
+    if (places.size() == 1 && !requireSubtabRow) return places.front();
+    const auto fragments = LabelledSubtabButtons(nodes, stashTabButtons, &GameText::IsFragmentsSubtabText);
+    std::optional<size_t> lowest;
+    bool tie = false;
+    for (const size_t place : places) {
+        if (!BesideSubtab(nodes, place, fragments)) continue;
+        if (!lowest || nodes[place].CenterY() > nodes[*lowest].CenterY() + 1.f) { lowest = place; tie = false; }
+        else if (std::abs(nodes[place].CenterY() - nodes[*lowest].CenterY()) <= 1.f) tie = true;
+    }
+    if (!lowest || tie) return std::nullopt;
+    return lowest;
+}
+
+// The element that holds a walked button (its parent's address): a subtab button's subtab row. 0: none.
+inline uintptr_t ParentAddress(const std::vector<BenchNode>& nodes, const BenchNode& node) {
+    return node.parent >= 0 && static_cast<size_t>(node.parent) < nodes.size()
+        ? nodes[static_cast<size_t>(node.parent)].address : 0;
+}
+
 // Discover controls from the live UI tree and geometry. We don't depend on
 // the hideout position or window resolution. The ninth icon is deliberately
-// excluded because it is not one of the eight tablet categories.
+// excluded because it is not one of the eight tablet categories. `strict`: the host cannot tell
+// the shown tab (StrictSubtabPick); none: the original subtab pick.
 inline std::optional<TabletStashTargets> DiscoverTabletStash(
-    const std::vector<BenchNode>& nodes) {
+    const std::vector<BenchNode>& nodes, const std::optional<StrictSubtabPick>& strict = std::nullopt) {
     std::optional<TabletStashTargets> found;
     for (size_t panelIndex = 0; panelIndex < nodes.size(); ++panelIndex) {
         const auto& panel = nodes[panelIndex];
@@ -287,16 +426,17 @@ inline std::optional<TabletStashTargets> DiscoverTabletStash(
         }
 
         // The Tablet subtab is a fixed sibling control above the category row. Its label is
-        // the game's localized "Tablets" subtab name (any client language, exact match).
-        // A stash tab other than the Fragment tab has no such subtab, so no candidate is
-        // kept and no stash click can follow (TabletReforgeController::Ready).
-        for (size_t i = 0; i < nodes.size(); ++i) {
-            if (nodes[i].parent < 0 || !GameText::IsTabletsSubtabText(nodes[i].text)) continue;
-            const auto& button = nodes[static_cast<size_t>(nodes[i].parent)];
-            if (button.w > 70 && button.h > 22 && button.CenterY() < grid.y - cell * 2)
-                current.tabletTab = button;
-        }
-        if (current.tabletTab.address == 0) continue;
+        // the game's localized "Tablets" subtab name (any client language, exact match); while the
+        // host cannot tell the shown tab, a stash tab button or tab list entry named so is never taken
+        // for it (FindShownTabletsSubtab). A stash tab other than the Fragment tab has no such subtab,
+        // so no candidate is kept and no stash click can follow (TabletReforgeController::Ready).
+        const float aboveY = grid.y - cell * 2;
+        const auto tabletTab = strict
+            ? FindShownTabletsSubtab(nodes, strict->stashTabButtons, aboveY, strict->tabNamedLikeSubtab)
+            : LastTabletsLabelButton(nodes, aboveY);
+        if (!tabletTab || nodes[*tabletTab].address == 0) continue;
+        current.tabletTab = nodes[*tabletTab];
+        current.subtabRow = ParentAddress(nodes, current.tabletTab);
 
         // Same tab may contain nested pages_container controls. Keep the
         // candidate with the most concrete occupied tiles; ambiguity is an
@@ -308,15 +448,6 @@ inline std::optional<TabletStashTargets> DiscoverTabletStash(
     return found;
 }
 
-// A control's rectangle (client px) the host names, such as a stash tab button.
-struct UiRect {
-    float x = 0, y = 0, w = 0, h = 0;
-};
-inline bool NodeOverlapsRect(const BenchNode& node, const UiRect& rect) {
-    if (!(rect.w > 0) || !(rect.h > 0) || !(node.w > 0) || !(node.h > 0)) return false;
-    return node.x < rect.x + rect.w && rect.x < node.x + node.w && node.y < rect.y + rect.h && rect.y < node.y + node.h;
-}
-
 // The Fragment stash tab's Tablets subtab button while another subtab of that tab (Fragments, Trials) is
 // shown. DiscoverTabletStash finds nothing then (the Tablets pane, its grid and its buttons are hidden,
 // and a walk reads visible nodes only), and nothing else would ever select the subtab. The button is
@@ -324,36 +455,17 @@ inline bool NodeOverlapsRect(const BenchNode& node, const UiRect& rect) {
 // the game's Tablets subtab text) beside, in the same row and of the same height, a button labelled
 // exactly with the game's Fragments subtab text, and neither lying on a stash tab button the host
 // reports (`stashTabButtons`: a user may name stash tabs "Tablets" and "Fragments"). One such Tablets
-// button, else none (two at different places are ambiguous: no click).
+// button, else none (two at different places are ambiguous: no click). The cycle compares the button's
+// subtab row (ParentAddress) with the confirmed pane's (TabletTabSelection::AcceptsSubtabRow): the
+// selected and the other subtab buttons may be different elements of that row.
 inline std::optional<BenchNode> FindTabletsSubtabButton(const std::vector<BenchNode>& nodes,
                                                         const std::vector<UiRect>& stashTabButtons) {
-    const auto labelled = [&](bool (*isLabel)(std::string_view)) {
-        std::vector<size_t> buttons;
-        for (size_t i = 0; i < nodes.size(); ++i) {
-            const int parent = nodes[i].parent;
-            if (parent < 0 || static_cast<size_t>(parent) >= nodes.size() || !isLabel(nodes[i].text)) continue;
-            const auto& button = nodes[static_cast<size_t>(parent)];
-            if (!(button.w > 70) || !(button.h > 22) || button.w > 600 || button.h > 120) continue;
-            if (std::any_of(stashTabButtons.begin(), stashTabButtons.end(),
-                            [&](const UiRect& tab) { return NodeOverlapsRect(button, tab); })) continue;
-            buttons.push_back(static_cast<size_t>(parent));
-        }
-        return buttons;
-    };
-    const auto tablets = labelled(&GameText::IsTabletsSubtabText);
-    const auto fragments = labelled(&GameText::IsFragmentsSubtabText);
+    const auto tablets = LabelledSubtabButtons(nodes, stashTabButtons, &GameText::IsTabletsSubtabText);
+    const auto fragments = LabelledSubtabButtons(nodes, stashTabButtons, &GameText::IsFragmentsSubtabText);
     std::optional<BenchNode> found;
     for (const size_t t : tablets) {
         const auto& tab = nodes[t];
-        const bool besideFragments = std::any_of(fragments.begin(), fragments.end(), [&](size_t f) {
-            const auto& other = nodes[f];
-            return f != t &&
-                std::abs(other.CenterY() - tab.CenterY()) <= (std::max)(3.f, tab.h * .25f) &&
-                std::abs(other.h - tab.h) <= (std::max)(3.f, tab.h * .2f) &&
-                (other.x >= tab.x + tab.w - 1 || tab.x >= other.x + other.w - 1) &&
-                std::abs(other.CenterX() - tab.CenterX()) <= (std::max)(tab.w, other.w) * 4.f;
-        });
-        if (!besideFragments) continue;
+        if (!BesideSubtab(nodes, t, fragments)) continue;
         if (found && !SameControl(*found, tab)) return std::nullopt;
         if (!found) found = tab;
     }

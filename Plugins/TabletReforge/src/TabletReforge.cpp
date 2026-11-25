@@ -29,7 +29,7 @@
 POEFIXER_PLUGIN_INFO(
     "TabletReforge",
     "Tablet Reforge",
-    "1.1.1",
+    "1.1.2",
     "v1sualxD, Omer Faruk ARPA, POEFixer",
     "Runs the tablet reforge cycle: takes tablets from your stash, reforges trios at the Reforging Bench and puts the results back.")
 

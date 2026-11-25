@@ -49,6 +49,18 @@ class TabletReforgeController {
     static int64_t MsBetween(Clock::time_point from, Clock::time_point to) {
         return std::chrono::duration_cast<std::chrono::milliseconds>(to - from).count();
     }
+    // What a walk of the stash interface found, as the debug recording names it.
+    static const char* TabletWalkName(TabletReforgeGuards::TabletWalk walk) {
+        switch (walk) {
+            case TabletReforgeGuards::TabletWalk::Targets: return "tablets_pane";
+            case TabletReforgeGuards::TabletWalk::PaneOnly: return "tablets_pane_drawing";
+            case TabletReforgeGuards::TabletWalk::SubtabButton: return "other_subtab";
+            case TabletReforgeGuards::TabletWalk::NoPane: return "no_pane";
+            case TabletReforgeGuards::TabletWalk::OtherPane: return "other_pane";
+            case TabletReforgeGuards::TabletWalk::Unjudged: break;
+        }
+        return "unjudged";
+    }
     enum class Phase { Idle, InitialScan, Transfer, WaitTransfer, Forge, WaitForge, WaitResult };
     enum class StashStage { Idle, PendingStart, NavigateTab, NavigateCategory, NavigatePage, AwaitPage,
         ReadPage, WaitPull, CheckTabletTooltip, WaitTabletClipboard, Deposit, WaitDeposit, Finished,
@@ -203,7 +215,10 @@ class TabletReforgeController {
     // budgets of the loops that send input (kMaxClickAttempts each).
     TabletReforgeGuards::StepClock stepClock_;
     StashStage stepStage_ = StashStage::Idle;
-    TabletReforgeGuards::AttemptBudget benchClicks_, stashClicks_, tabClicks_, hoverTries_;
+    TabletReforgeGuards::AttemptBudget benchClicks_, stashClicks_, hoverTries_;
+    // The Tablet stash tab's clicks and, the host unable to tell the shown tab, the pane the walk confirmed
+    // (CycleGuards.h TabletTabSelection): one stash visit's worth, reset when the visit ends.
+    TabletReforgeGuards::TabletTabSelection tabSelection_;
     // The clicks on the Tablets subtab while another subtab of the Fragment tab is shown (reset once the
     // Tablets pane is found), and the stash UI clicks dropped because their control changed before the
     // press (reset once a page is bound).
@@ -214,6 +229,8 @@ class TabletReforgeController {
     std::optional<BenchNode> tabletsSubtabButton_;
     Clock::time_point subtabClickAt_{};
     static constexpr int kSubtabClickSettleMs = 600;
+    // What the last walk of the stash interface found (AttachTabletStash).
+    TabletReforgeGuards::TabletWalk lastTabletWalk_ = TabletReforgeGuards::TabletWalk::Unjudged;
     uintptr_t hoverItem_ = 0;
     float lastAttemptX_ = 0, lastAttemptY_ = 0;
     bool lastAttemptValid_ = false;
@@ -1130,16 +1147,33 @@ class TabletReforgeController {
             debugLog_ << "cursor_inventory_snapshot ready=" << cursor.Ready << " stamp=" << cursor.ScanStamp
                 << " items=" << cursor.Value.Items.size() << "\n";
             if (stashTargets_) {
+                const auto& subtab = stashTargets_->tabletTab;
                 debugLog_ << "tablet_stash_ui_grid=" << stashTargets_->grid.x << "," << stashTargets_->grid.y
                     << " size=" << stashTargets_->grid.w << "x" << stashTargets_->grid.h
                     << " cell=" << stashTargets_->cellSize
-                    << " occupied_slots=" << stashTargets_->occupiedSlots.size() << "\n";
+                    << " occupied_slots=" << stashTargets_->occupiedSlots.size()
+                    << " tablets_subtab=" << subtab.x << "," << subtab.y << " " << subtab.w << "x" << subtab.h << "\n";
             }
             const auto tabs = c->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own);
             debugLog_ << "stash_open=" << tabs.IsOpen() << " stash_status=" << tabs.Status << " active_tabs=";
             for (const auto& tab : tabs.Tabs)
                 if (tab.IsActive == 1) debugLog_ << "[" << tab.Index << ":" << tab.Name << "]";
             debugLog_ << "\n";
+            // The host's whole view of the tab list (IsActive -1: it cannot tell which tab is shown), the tab
+            // the setting picks, and what the cycle's own walk found.
+            const auto* chosenTab = tabs.IsOpen() ? SelectedTabletTab(tabs) : nullptr;
+            debugLog_ << "stash_tabs supported=" << tabs.Supported << " status=" << tabs.Status
+                << " listed=" << tabs.Tabs.size() << " chosen_index=" << (chosenTab ? chosenTab->Index : -1)
+                << " tab_clicks=" << tabSelection_.ClicksUsed() << " pane_confirmed=" << tabSelection_.Confirmed()
+                << " click_owed=" << tabSelection_.ClickOwed()
+                << " subtab_clicks=" << subtabClicks_.Used()
+                << " last_walk=" << TabletWalkName(lastTabletWalk_)
+                << " toggle_on_screen=" << tabs.Toggle.OnScreen << " toggle_rect=" << tabs.Toggle.X << ","
+                << tabs.Toggle.Y << " " << tabs.Toggle.W << "x" << tabs.Toggle.H << "\n";
+            for (const auto& tab : tabs.Tabs)
+                debugLog_ << "  stash_tab index=" << tab.Index << " name=[" << tab.Name << "] active=" << tab.IsActive
+                    << " on_screen=" << tab.OnScreen << " rect=" << tab.X << "," << tab.Y << " " << tab.W << "x" << tab.H
+                    << "\n";
             const auto inventories = c->Inventory.GetAll();
             for (const auto& inv : inventories) {
                 size_t tabletCount = 0;
@@ -1364,9 +1398,15 @@ class TabletReforgeController {
         const int index = GameText::SelectTabletStashTab(names, stashTabName_);
         return index < 0 ? nullptr : &tabs.Tabs[static_cast<size_t>(index)];
     }
-    bool TabletTabActive(const PluginSDK::StashTabList& tabs) const {
+    // A walked Tablets pane as TabletReforgeGuards::TabletTabSelection compares it.
+    static TabletReforgeGuards::TabletPaneId PaneIdOf(const TabletStashTargets& targets) {
+        return {targets.panel.address, targets.subtabRow};
+    }
+    // The host does not report another stash tab shown (its "cannot tell" leaves it to the walk:
+    // TabletReforgeGuards::TabletTabNotRefused).
+    bool TabletTabNotRefused(const PluginSDK::StashTabList& tabs) const {
         const auto* tab = tabs.IsOpen() ? SelectedTabletTab(tabs) : nullptr;
-        return tab && tab->IsActive == 1;
+        return tab && TabletReforgeGuards::TabletTabNotRefused(tab->IsActive);
     }
     bool TabletStashPanelOpen(const PluginSDK::Context* c) const {
         return c->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own).IsOpen();
@@ -1503,7 +1543,10 @@ class TabletReforgeController {
             switch (TabletReforgeGuards::DecideWorldPress([&] { return CheckWorldTarget(c); },
                                                           [&] { return ReadWorldPressNow(c); })) {
                 case WorldPress::Press: break;
-                case WorldPress::Retry: ReleaseWorldClick(); return true;
+                case WorldPress::Retry:
+                    // Nothing went down: the delivered click is still owed.
+                    if (worldClickTarget_ == WorldTarget::StashTab) tabSelection_.ClickEnded(now, false);
+                    ReleaseWorldClick(); return true;
                 case WorldPress::StopInventoryOpen: Stop(Msg::TrF("stop_inventory_open")); return true;
                 case WorldPress::StopFocus: Stop(Msg::TrF("stop_world_focus")); return true;
                 case WorldPress::StopCursorMoved: Stop(Msg::TrF("stop_world_cursor")); return true;
@@ -1525,6 +1568,9 @@ class TabletReforgeController {
         }
         worldClickPhase_ = WorldClickPhase::Idle;
         stashActionAt_ = now;
+        // Delivered on the tab itself; a click on the list toggle only opens the list: the tab's click is
+        // still owed (TabletTabSelection takes no pane before one).
+        if (worldClickTarget_ == WorldTarget::StashTab) tabSelection_.ClickEnded(now, !worldClickTab_.toggle);
         RequestScan(c, 1);
         return true;
     }
@@ -1653,28 +1699,49 @@ class TabletReforgeController {
     // ---- the Tablet stash page in the UI -------------------------------------------------------
 
     bool AttachTabletStash(const PluginSDK::Context* c, const std::filesystem::path& directory, bool writeDiagnostic = true) {
+        using TabletReforgeGuards::TabletWalk;
         tabletsSubtabButton_.reset();
+        lastTabletWalk_ = TabletWalk::Unjudged;
         window_ = c->Game.GetGameWindow();
         RECT client{};
         if (!window_ || !::GetClientRect(window_, &client)) return false;
         width_ = client.right; height_ = client.bottom;
         const auto tabs = c->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own);
-        if (!TabletTabActive(tabs)) return false;
+        if (!TabletTabNotRefused(tabs)) return false;
         std::vector<BenchNode> nodes;
         int budget = 8000;
         stashWalkAt_ = Clock::now();
         ReadUi(c, c->Ui.GetGameUiRoot(), -1, 0, budget, nodes);
-        stashTargets_ = budget > 0 ? DiscoverTabletStash(nodes) : std::nullopt;
-        if (stashTargets_) { subtabClicks_.Reset(); return true; }
+        // The host cannot tell the shown tab: the subtab is picked strictly (never a stash tab button or
+        // list entry the host reports; with a tab named like it, a lone candidate must lie in the subtab
+        // row, its other button may be unreported), and once a pane is latched this visit only that pane
+        // (and a subtab button of its row) counts, never another Fragment tab's (TabletTabSelection). The
+        // host's 1 keeps the original pick.
+        const auto* chosen = SelectedTabletTab(tabs);
+        const bool hostCannotTell = chosen && chosen->IsActive == -1;
+        const auto stashTabButtons = StashTabButtonsOnScreen(tabs);
+        std::optional<StrictSubtabPick> strict;
+        if (hostCannotTell) strict = StrictSubtabPick{stashTabButtons, StashTabNamedLikeTabletsSubtab(tabs)};
+        stashTargets_ = budget > 0 ? DiscoverTabletStash(nodes, strict) : std::nullopt;
+        if (stashTargets_ && hostCannotTell && !tabSelection_.Accepts(PaneIdOf(*stashTargets_))) {
+            stashTargets_.reset();
+            lastTabletWalk_ = TabletWalk::OtherPane;
+            return false;
+        }
+        if (stashTargets_) { subtabClicks_.Reset(); lastTabletWalk_ = TabletWalk::Targets; return true; }
         // Another subtab of the Fragment tab is shown (its Tablets pane is hidden, so not walked): its
         // Tablets subtab button, next to the Fragments one, never on a stash tab button the host names
         // (a user's tabs may be named so). SelectTabletsSubtab clicks it. A walk that shows the Tablets
         // pane but found no targets (a control not drawn yet) gives none: that subtab is already shown.
         if (budget > 0) {
-            std::vector<UiRect> stashTabButtons;
-            for (const auto& tab : tabs.Tabs) stashTabButtons.push_back({tab.X, tab.Y, tab.W, tab.H});
-            stashTabButtons.push_back({tabs.Toggle.X, tabs.Toggle.Y, tabs.Toggle.W, tabs.Toggle.H});
             tabletsSubtabButton_ = TabletsSubtabButtonToSelect(nodes, stashTabButtons);
+            lastTabletWalk_ = tabletsSubtabButton_ ? TabletWalk::SubtabButton
+                : (TabletsPaneShown(nodes) ? TabletWalk::PaneOnly : TabletWalk::NoPane);
+            if (tabletsSubtabButton_ && hostCannotTell &&
+                !tabSelection_.AcceptsSubtabRow(ParentAddress(nodes, *tabletsSubtabButton_))) {
+                tabletsSubtabButton_.reset();
+                lastTabletWalk_ = TabletWalk::OtherPane;
+            }
         }
         // The full UI-text dump: only while the user records a debug capture, once per cycle start.
         if (!writeDiagnostic ||
@@ -1937,7 +2004,9 @@ class TabletReforgeController {
         if (stashInputMode_) {
             if (!stashTargets_ || !Foreground(c) || c->Game.GetGameWindow() != window_ ||
                 c->Game.GetAreaChangeCounter() != area_ || c->Game.IsHostAutomationActive()) return false;
-            if (!TabletTabActive(c->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own))) return false;
+            // The host's "cannot tell" is no refusal: the live Tablets subtab below (the walk's, never a
+            // stash tab button) proves the Fragment tab shown.
+            if (!TabletTabNotRefused(c->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own))) return false;
             RECT client{};
             return ::GetClientRect(window_, &client) && client.right == width_ && client.bottom == height_ &&
                 LiveNode(c, stashTargets_->tabletTab, c->Ui.GetGameUiRoot());
@@ -2131,7 +2200,7 @@ class TabletReforgeController {
         stashUiCategory_ = stashUiPage_ = -1;
         stashTargets_.reset();
         stashMatchFailedAt_ = {}; stashPageRefreshAt_ = {};
-        stashClicks_.Reset(); tabClicks_.Reset();
+        stashClicks_.Reset(); tabSelection_.Reset();   // the tab is selected (and its pane confirmed) again
         stashStage_ = StashStage::WaitStashOpen; stashActionAt_ = now;
         status_ = Msg::TrF("status_page_again");
     }
@@ -2198,9 +2267,13 @@ class TabletReforgeController {
 
     // ---- the cycle's steps -----------------------------------------------------------------------
 
+    // The stash visit ends (to the bench, or from the bench back to a stash to be opened again): the next
+    // visit selects the Tablet stash tab, and confirms its pane, anew (tabSelection_). A return that stays
+    // at the open stash (Deposit) keeps the visit's confirmed pane.
     void PauseCycleForBench(Msg::Line message) {
         UnbindStashPage();
         ReleaseInput(); phase_ = Phase::Idle; pending_ = false; targets_.reset();
+        tabSelection_.Reset();
         stashInputMode_ = false; stashTargets_.reset(); stashStage_ = StashStage::CloseStashForBench;
         stashFromExhaustion_ = false; stashActionAt_ = Clock::now(); status_ = std::move(message);
     }
@@ -2213,6 +2286,7 @@ class TabletReforgeController {
             stashDepositInit_ = false; stashDepositItem_.reset(); stashStage_ = StashStage::Deposit;
         } else {
             stashInputMode_ = false; stashTargets_.reset(); stashResumeForDeposit_ = true;
+            tabSelection_.Reset();
             stashStage_ = StashStage::CloseBenchForStash;
         }
     }
@@ -2329,17 +2403,10 @@ class TabletReforgeController {
             PauseCycleForStash(Msg::TrF("status_no_trio_returning"));
         }
     }
-    // Clicks the selected Tablet stash tab (or the toggle of a collapsed tab list) once per
-    // call, at most kMaxClickAttempts times until the host reports it active.
+    // Clicks the selected Tablet stash tab (or the toggle of a collapsed tab list) once per call; the
+    // budget (kMaxClickAttempts) is TabletTabReady's.
     void SelectTabletTab(const PluginSDK::Context* c, const PluginSDK::StashTabList& tabs,
                          const PluginSDK::StashTab& tabletTab, Clock::time_point now) {
-        if (tabClicks_.Exhausted()) {
-            const std::string attempts = std::to_string(TabletReforgeGuards::kMaxClickAttempts);
-            Stop(tabletTab.IsActive < 0
-                ? Msg::TrF("stop_tab_unknown_active", { { "count", attempts } })
-                : Msg::TrF("stop_tab_not_selected", { { "count", attempts } }));
-            return;
-        }
         const auto clickTab = tabletTab.OnScreen
             ? std::optional<POINT>(POINT{static_cast<LONG>(tabletTab.CenterX()), static_cast<LONG>(tabletTab.CenterY())})
             : (tabs.Toggle.OnScreen ? std::optional<POINT>(POINT{static_cast<LONG>(tabs.Toggle.CenterX()),
@@ -2348,8 +2415,65 @@ class TabletReforgeController {
         // (CheckWorldTarget).
         worldClickTab_ = tabletTab.OnScreen ? StashTabClick{false, tabletTab.Index, tabletTab.Name}
                                             : StashTabClick{true, -1, std::string()};
-        if (clickTab && ClickWorldPoint(c, *clickTab, WorldTarget::StashTab)) { tabClicks_.Count(); stashActionAt_ = now; }
+        if (clickTab && ClickWorldPoint(c, *clickTab, WorldTarget::StashTab)) { tabSelection_.ClickSent(); stashActionAt_ = now; }
         status_ = Msg::TrF("status_selecting_tab");
+    }
+    // The stash is open (PendingStart, WaitStashOpen): the Tablet stash tab the setting picks is shown and
+    // the walk found its Tablets pane with every target (true: the caller goes on), else this step clicked
+    // the tab or the Tablets subtab, waits with its status, or stopped (false). The host's answer decides
+    // which tab is shown; when it cannot tell, a pane is taken only after a delivered click on the tab, and
+    // the pane first taken is the only one for the rest of the visit (CycleGuards.h TabletTabSelection): a
+    // step that calls this again while its start checks wait never clicks the tab again. A walk that is not
+    // due yet tells only what the last one found (the cached pane, the subtab button), never that the pane
+    // is missing.
+    bool TabletTabReady(const PluginSDK::Context* c, const PluginSDK::StashTabList& tabs,
+                        const PluginSDK::StashTab& tabletTab, const std::filesystem::path& directory,
+                        Clock::time_point now, bool writeDiagnostic) {
+        using TabletReforgeGuards::TabletTabStep;
+        using TabletReforgeGuards::TabletWalk;
+        // SelectTabletTab's click points: the tab itself, else the toggle of a collapsed tab list.
+        const bool clickable = tabletTab.OnScreen || tabs.Toggle.OnScreen;
+        auto step = tabSelection_.Before(tabletTab.IsActive, clickable, now);
+        if (step == TabletTabStep::Walk) {
+            TabletWalk walk = TabletWalk::Unjudged;
+            if (StashWalkDue(now)) {
+                AttachTabletStash(c, directory, writeDiagnostic);
+                walk = lastTabletWalk_;
+            } else if (stashTargets_) {
+                walk = TabletWalk::Targets;
+            } else if (tabletsSubtabButton_) {
+                walk = TabletWalk::SubtabButton;
+            }
+            step = tabSelection_.After(tabletTab.IsActive, clickable, walk,
+                stashTargets_ ? PaneIdOf(*stashTargets_) : TabletReforgeGuards::TabletPaneId{}, now);
+        }
+        const std::string attempts = std::to_string(TabletReforgeGuards::kMaxClickAttempts);
+        switch (step) {
+            case TabletTabStep::Proceed:
+                return true;
+            case TabletTabStep::ClickTab:
+                SelectTabletTab(c, tabs, tabletTab, now);
+                return false;
+            case TabletTabStep::Settle:
+                status_ = Msg::TrF("status_selecting_tab");
+                return false;
+            case TabletTabStep::SelectSubtab:
+                if (!SelectTabletsSubtab(c, now)) status_ = Msg::TrF("status_wait_tablets_subtab");
+                return false;
+            case TabletTabStep::StopNotSelected:
+                Stop(Msg::TrF("stop_tab_not_selected", { { "count", attempts } }));
+                return false;
+            case TabletTabStep::StopUnknown:
+                Stop(Msg::TrF("stop_tab_unknown_active", { { "count", attempts } }));
+                return false;
+            case TabletTabStep::StopUnknownNoClick:
+                Stop(Msg::TrF("stop_tab_unknown_unclickable"));
+                return false;
+            case TabletTabStep::Wait: case TabletTabStep::Walk:
+                break;
+        }
+        status_ = Msg::TrF("status_wait_tablets_subtab");
+        return false;
     }
     // What a step that timed out was waiting for (kStepTimeoutMs with the game in front): a key.
     static const char* StepTimeoutWhat(StashStage stage) {
@@ -2594,12 +2718,7 @@ class TabletReforgeController {
             stashActionAt_ = now;
             const auto* tabletTab = SelectedTabletTab(tabs);
             if (!tabletTab) { status_ = Msg::TrF(kNoTabletTabStatus); return; }
-            if (tabletTab->IsActive != 1) { SelectTabletTab(c, tabs, *tabletTab, now); return; }
-            tabClicks_.Reset();
-            if (!AttachTabletStashThrottled(c, directory, now)) {
-                if (SelectTabletsSubtab(c, now)) return;
-                status_ = Msg::TrF("status_wait_tablets_subtab"); return;
-            }
+            if (!TabletTabReady(c, tabs, *tabletTab, directory, now, false)) return;
             switch (TabletReforgeGuards::AfterStashOpened(stashStartChecked_, stashResumeForDeposit_)) {
                 case TabletReforgeGuards::StashOpenedNext::StartChecks:
                     // The cycle opened the stash at Start: the same checks as a stash open at Start.
@@ -2652,12 +2771,7 @@ class TabletReforgeController {
             ReleaseScanFlags();
             const auto* tabletTab = SelectedTabletTab(tabs);
             if (!tabletTab) { status_ = Msg::TrF(kNoTabletTabStatus); return; }
-            if (tabletTab->IsActive != 1) { SelectTabletTab(c, tabs, *tabletTab, now); return; }
-            tabClicks_.Reset();
-            if (!AttachTabletStashThrottled(c, directory, now, true)) {
-                if (SelectTabletsSubtab(c, now)) return;
-                status_ = Msg::TrF("status_wait_tablets_subtab"); return;
-            }
+            if (!TabletTabReady(c, tabs, *tabletTab, directory, now, true)) return;
             RunStartChecks(c, now);
             return;
         }
@@ -3481,6 +3595,7 @@ public:
         tooltipConfirmDue_ = false; tooltipJudge_.DropBaseline();
         ResetCursorProof(); benchClosedReadings_ = 0;
         ReleaseInput(); ReleaseWorldClick(); phase_ = Phase::Idle; pending_ = false; targets_.reset(); stashTargets_.reset();
+        tabSelection_.Reset();
         pausedClick_ = TabletReforgeGuards::PausedClick::None; proveCursorBeforeClick_ = false; pullAfterPause_ = false;
         UnbindStashPage();
         stashCycle_ = false; stashInputMode_ = false; stashStage_ = StashStage::Idle; stepStage_ = StashStage::Idle;
@@ -3557,8 +3672,9 @@ public:
         stepStage_ = StashStage::Idle;   // the first TickStash starts the step clock
         pausedClick_ = TabletReforgeGuards::PausedClick::None; proveCursorBeforeClick_ = false; pullAfterPause_ = false;
         hoverItem_ = 0;
-        benchClicks_.Reset(); stashClicks_.Reset(); tabClicks_.Reset(); hoverTries_.Reset();
+        benchClicks_.Reset(); stashClicks_.Reset(); tabSelection_.Reset(); hoverTries_.Reset();
         subtabClicks_.Reset(); uiClickAborts_.Reset(); subtabClickAt_ = {}; tabletsSubtabButton_.reset();
+        lastTabletWalk_ = TabletReforgeGuards::TabletWalk::Unjudged;
         stashDiscoveryWritten_ = false;
         RequestStashObjectScan(c);
         const HWND gameWindow = c->Game.GetGameWindow();

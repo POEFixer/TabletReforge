@@ -8,9 +8,9 @@
 // and what a stash step does after a pause, the clipboard rules (who wrote it, what goes back: only the
 // hovered tablet's copy, a busy clipboard retried, a late copy waited for, which copied text decides,
 // the copied text's size cap, the Ctrl+C gate), the world target re-projection, the
-// host-window, status-window, menu-Escape and stop-key rules, the host capability check, the start
-// checks after the stash opens, the stash page re-walk and walk throttle and the settings save
-// debounce. No SDK and no Win32 here, so tests/CycleGuardsTests.cpp runs it without the game.
+// host-window, status-window, menu-Escape and stop-key rules, the host capability check, the Tablet
+// stash tab's selection, the start checks after the stash opens, the stash page re-walk and walk
+// throttle and the settings save debounce. No SDK and no Win32 here, so tests/CycleGuardsTests.cpp runs it without the game.
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -432,6 +432,140 @@ inline StashOpenedNext AfterStashOpened(bool startChecksDone, bool resumeForDepo
     if (resumeForDeposit) return StashOpenedNext::ReturnBag;
     return startChecksDone ? StashOpenedNext::ScanPages : StashOpenedNext::StartChecks;
 }
+
+// ---- the Tablet stash tab, the stash open ---------------------------------------------------------
+//
+// `isActive` is the host's StashTab.IsActive for the tab the setting picks: 1 that tab is shown, 0
+// another tab is shown, -1 the host cannot tell (its tab list and the stash's tab pages do not line up,
+// as in a stash with tabs it cannot count alike, such as "(Unavailable)" ones). Only 0 refuses the tab:
+// with -1 the plugin's own walk decides, and every stash click still needs the walked Tablets pane
+// (its grid and its Tablets subtab live, the page bound to a matching inventory).
+inline bool TabletTabNotRefused(int isActive) { return isActive != 0; }
+
+// What the cycle does with that tab before it goes on (PendingStart, WaitStashOpen): a step of
+// TabletTabSelection. A click that went out waits kTabClickSettleMs after it ended before the walk judges it.
+inline constexpr int kTabClickSettleMs = 600;
+enum class TabletTabStep { Walk, ClickTab, Settle, Wait, Proceed, SelectSubtab, StopNotSelected, StopUnknown,
+                           StopUnknownNoClick };
+// What the walk of the stash interface found: the Tablets pane with every target; the pane shown with a
+// control not drawn yet; another subtab of the Fragment tab shown, with its Tablets subtab button; none
+// of these; or (the host unable to tell, a pane already confirmed) another pane than the confirmed one.
+// Unjudged: no walk could tell (none was due, it was cut short, no game window).
+enum class TabletWalk { Unjudged, Targets, PaneOnly, SubtabButton, NoPane, OtherPane };
+
+// A Tablets pane as the walk found it: its pages area and its subtab row (the element holding the
+// Fragment tab's subtab buttons; the selected and the other subtab buttons may be different elements of it).
+struct TabletPaneId {
+    uintptr_t pages = 0, row = 0;
+};
+
+// The Tablet stash tab's selection during one stash visit (PendingStart, WaitStashOpen); Reset begins a
+// visit (Start, Stop, a restart of the stash navigation, the stash left for the bench).
+//
+// The host's 1 (the named tab shown): the walk decides, as before; its pane is latched for the visit. The
+// host's 0 (another tab shown): the tab is clicked, kMaxClickAttempts clicks per visit, then
+// StopNotSelected. The host's -1 (it cannot tell): a pane is accepted only after a click on the named tab
+// that was DELIVERED (its button released; a click refused or dropped before its button went down is not)
+// and has settled for kTabClickSettleMs, and the first pane accepted is latched for the visit: from then on
+// ONLY that pane counts (its pages area or its subtab row the same element; another Fragment tab's pane has
+// neither). A walk that shows no pane or another one makes the plugin click the named tab again (counted)
+// and wait for that pane; after kMaxClickAttempts clicks per visit without it: StopUnknown. While a
+// delivered click is owed, the step never walks to accept a pane.
+//
+// The one acceptance without a delivered click: -1 with nothing to click (the tab off screen, no list
+// toggle reported) before anything was confirmed in the visit - the walk looks, the pane shown goes on.
+// After a confirmation, an unclickable tab can only find the latched pane again. No acceptable pane for
+// kTabClickSettleMs with nothing to click: StopUnknownNoClick (no click counted).
+class TabletTabSelection {
+public:
+    void Reset() {
+        clicks_.Reset();
+        clickDoneAt_ = {};
+        unclickableSince_ = {};
+        needClick_ = true;
+        confirmed_ = false;
+        pane_ = {};
+    }
+    // Each tick of the step, before any walk. `clickable`: the tab or the list toggle is on screen.
+    TabletTabStep Before(int isActive, bool clickable, Clock::time_point now) {
+        if (isActive == -1 && !clickable) {
+            if (unclickableSince_ == Clock::time_point{}) unclickableSince_ = now;
+        } else {
+            unclickableSince_ = {};
+        }
+        if (isActive == 1) return TabletTabStep::Walk;
+        if (isActive == 0) {
+            needClick_ = true;   // another tab is shown: only a delivered click may show the latched pane again
+            return clicks_.Exhausted() ? TabletTabStep::StopNotSelected : TabletTabStep::ClickTab;
+        }
+        if (needClick_) {
+            // Nothing to click: look for the pane (After accepts only the latched one, or - nothing
+            // confirmed yet - the one shown).
+            if (!clickable) return TabletTabStep::Walk;
+            return clicks_.Exhausted() ? TabletTabStep::StopUnknown : TabletTabStep::ClickTab;
+        }
+        if (clickDoneAt_ != Clock::time_point{} && now - clickDoneAt_ < std::chrono::milliseconds(kTabClickSettleMs))
+            return TabletTabStep::Settle;
+        return TabletTabStep::Walk;
+    }
+    // After the walk Before asked for. `pane`: the walked pane (Targets).
+    TabletTabStep After(int isActive, bool clickable, TabletWalk walk, const TabletPaneId& pane,
+                        Clock::time_point now) {
+        if (isActive == 1) {
+            if (walk == TabletWalk::Targets) { Latch(pane); return TabletTabStep::Proceed; }
+            return walk == TabletWalk::SubtabButton ? TabletTabStep::SelectSubtab : TabletTabStep::Wait;
+        }
+        if (isActive != -1) return TabletTabStep::Wait;   // the host's 0 never walks
+        if (walk == TabletWalk::Targets && !Accepts(pane)) walk = TabletWalk::OtherPane;
+        switch (walk) {
+            case TabletWalk::Targets:
+                if (!confirmed_) Latch(pane);
+                needClick_ = false;
+                return TabletTabStep::Proceed;
+            case TabletWalk::SubtabButton: return TabletTabStep::SelectSubtab;
+            case TabletWalk::Unjudged: case TabletWalk::PaneOnly: return TabletTabStep::Wait;
+            case TabletWalk::NoPane: case TabletWalk::OtherPane: break;
+        }
+        needClick_ = true;
+        if (!clickable) {
+            const bool waited = unclickableSince_ != Clock::time_point{} &&
+                now - unclickableSince_ >= std::chrono::milliseconds(kTabClickSettleMs);
+            return waited ? TabletTabStep::StopUnknownNoClick : TabletTabStep::Wait;
+        }
+        return clicks_.Exhausted() ? TabletTabStep::StopUnknown : TabletTabStep::ClickTab;
+    }
+    // A click on the tab (or the list toggle) went out: counted against the visit's budget.
+    void ClickSent() { clicks_.Count(); }
+    // That click ended: `delivered` only when its button went down and was released; a click dropped
+    // before its button went down leaves the delivered click still owed.
+    void ClickEnded(Clock::time_point now, bool delivered) {
+        if (!delivered) return;
+        clickDoneAt_ = now;
+        needClick_ = false;
+    }
+    // A pane a walk shows while the host cannot tell is the latched one (or none is latched yet).
+    bool Accepts(const TabletPaneId& pane) const {
+        return !confirmed_ || (pane.pages != 0 && pane.pages == pane_.pages) ||
+            (pane.row != 0 && pane.row == pane_.row);
+    }
+    // The Tablets subtab button of a walk with the pane hidden lies in the latched pane's subtab row (or
+    // none is latched).
+    bool AcceptsSubtabRow(uintptr_t row) const { return !confirmed_ || (row != 0 && row == pane_.row); }
+    bool Confirmed() const { return confirmed_; }
+    bool ClickOwed() const { return needClick_; }
+    int ClicksUsed() const { return clicks_.Used(); }
+
+private:
+    void Latch(const TabletPaneId& pane) {
+        confirmed_ = true;
+        pane_ = pane;
+        needClick_ = false;
+    }
+    AttemptBudget clicks_;
+    Clock::time_point clickDoneAt_{}, unclickableSince_{};
+    bool needClick_ = true, confirmed_ = false;
+    TabletPaneId pane_;
+};
 
 // The Tablet stash page's UI tree is walked again (8000 nodes on the render thread) only when the
 // cached page is not usable: never walked yet, its grid or Tablets subtab no longer the live control,

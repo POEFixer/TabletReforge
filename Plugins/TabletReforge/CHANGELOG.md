@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.1.2
+
+- The cycle no longer stops at the stash with "POEFixer cannot tell which stash tab is active" when your
+  Tablet stash tab is selected and its Tablets subtab is shown. On some stashes POEFixer cannot tell which
+  stash tab is shown (seen with many tabs, "(Unavailable)" tabs and the tab list expanded): the cycle now
+  clicks your Tablet stash tab and, once that click went through, goes on as soon as it sees the Tablets
+  subtab with its tablet grid, or selects the Tablets subtab when another subtab is shown. For the rest of
+  the stash visit it works only in that Tablets subtab and does not click the tab again; when another tab
+  (or another Fragment tab) is shown meanwhile, it clicks your Tablet stash tab again and goes on only
+  once that same Tablets subtab is back. It clicks the tab 8 times at most per stash visit, then stops and
+  asks you to check the "Tablet stash tab" setting. When your Tablet stash tab is not on screen to be
+  clicked, the cycle still looks for its Tablets subtab and, if it is not shown, stops after a moment with
+  a line saying so instead of waiting 20 seconds. No tablet is clicked before the Tablets subtab and its
+  page are found, as before.
+- While POEFixer cannot tell which stash tab is shown, a stash tab or tab list entry that you named
+  "Tablets" is never taken for the Tablets subtab of your Fragment stash tab, also with the tab list
+  expanded.
+- A Diagnostics recording now lists every stash tab POEFixer sees (its name, whether it is the shown one,
+  whether it is on screen), so a report shows what the plugin saw.
+
 ## 1.1.1
 
 First release maintained by POEFixer, adopted from v1sualxD's Tablet Reforge 1.1.0. Thank you, @v1sualxD, for the plugin and the whole stash-to-bench cycle.
