@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.3
+
+- Built with the current plugin SDK headers (desktop 396: the Well of Souls offers; desktop 395: merchant tab listings and item granted skills). Nothing changes in what the plugin does.
+
 ## 1.1.2
 
 - The cycle no longer stops at the stash with "POEFixer cannot tell which stash tab is active" when your
