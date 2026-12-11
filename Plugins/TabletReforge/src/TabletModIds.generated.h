@@ -7,7 +7,7 @@
 
 namespace TabletReforge::GameTextData {
 
-// Every tablet mod Id (Domain 34) of the game version, sorted (byte order) for a binary search.
+// Every tablet mod Id (Domain 36) of the game version, sorted (byte order) for a binary search.
 inline constexpr std::array<std::string_view, 135> kTabletModIds{{
     "TowerAbyss4AdditionalChance",
     "TowerAbyssAdditionalChance",
