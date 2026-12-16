@@ -240,6 +240,22 @@ class TabletReforgeController {
     TabletReforgeGuards::ScanFlagLease scanFlags_;
     const PluginSDK::Context* ctx_ = nullptr;
     bool stashDiscoveryWritten_ = false;   // tablet-stash-discovery.txt: once per cycle start
+    // The automatic tab choices this cycle found to show no Tablets subtab (TabletTabStep::NoTabletsSubtab),
+    // each by the host's tab index and its name: GameText::SelectTabletStashTab skips the listed tab with
+    // both (another tab of the same name is still tried), so the next tab named like Tablets or Fragments is.
+    std::vector<std::pair<int, std::string>> rejectedTabs_;
+    // The last Tablet stash walk (AttachTabletStash) for the Diagnostics recording: its node count, the
+    // budget it left, the visible nodes the depth limit dropped (ReadUi) and the UI scale of its floors.
+    struct StashWalkStats { size_t nodes = 0; int budgetLeft = 0; int depthCut = 0; float uiScale = 1.f; };
+    StashWalkStats lastStashWalk_;
+    int walkDepthCut_ = 0;   // ReadUi: visible nodes below the depth limit since the walk began
+    // While a recording runs: the last walk that found no Tablet stash targets, written to
+    // tablet-stash-discovery.txt when the cycle stops (the first failing walk can be a frame in passing).
+    std::vector<BenchNode> failedStashWalk_;
+    int failedStashWalkBudget_ = 0;
+    StashWalkStats failedStashWalkStats_;   // that walk's own figures and verdict, for the dump's header
+    TabletReforgeGuards::TabletWalk failedStashWalkVerdict_ = TabletReforgeGuards::TabletWalk::Unjudged;
+    std::filesystem::path pluginDirectory_;
 
     // The plugin's own Escape (closing the stash, the bench or a POEFixer window): the stop key
     // ignores it (TabletReforgeGuards::IsUserEscape) until the key was read up once after it.
@@ -1079,7 +1095,10 @@ class TabletReforgeController {
                 int depth, int& budget, std::vector<BenchNode>& nodes, bool* complete = nullptr) {
         if (!address) return;
         if (depth > 24) {
-            if (complete && c->Ui.IsVisible(address)) *complete = false;
+            if (c->Ui.IsVisible(address)) {
+                if (complete) *complete = false;
+                ++walkDepthCut_;
+            }
             return;
         }
         if (--budget < 0) {
@@ -1170,6 +1189,12 @@ class TabletReforgeController {
                 << " last_walk=" << TabletWalkName(lastTabletWalk_)
                 << " toggle_on_screen=" << tabs.Toggle.OnScreen << " toggle_rect=" << tabs.Toggle.X << ","
                 << tabs.Toggle.Y << " " << tabs.Toggle.W << "x" << tabs.Toggle.H << "\n";
+            // The cycle's own last walk (8000 nodes from the game UI root), not the sample's short one below.
+            debugLog_ << "stash_walk nodes=" << lastStashWalk_.nodes << " budget_left=" << lastStashWalk_.budgetLeft
+                << " depth_cut=" << lastStashWalk_.depthCut << " ui_scale=" << lastStashWalk_.uiScale
+                << " client=" << width_ << "x" << height_ << " rejected_tabs=";
+            for (const auto& rejected : rejectedTabs_) debugLog_ << "[" << rejected.first << ":" << rejected.second << "]";
+            debugLog_ << "\n";
             for (const auto& tab : tabs.Tabs)
                 debugLog_ << "  stash_tab index=" << tab.Index << " name=[" << tab.Name << "] active=" << tab.IsActive
                     << " on_screen=" << tab.OnScreen << " rect=" << tab.X << "," << tab.Y << " " << tab.W << "x" << tab.H
@@ -1395,12 +1420,40 @@ class TabletReforgeController {
         std::vector<std::string> names;
         names.reserve(tabs.Tabs.size());
         for (const auto& tab : tabs.Tabs) names.push_back(tab.Name);
-        const int index = GameText::SelectTabletStashTab(names, stashTabName_);
+        std::vector<size_t> skipped;
+        for (size_t i = 0; i < tabs.Tabs.size(); ++i)
+            if (std::any_of(rejectedTabs_.begin(), rejectedTabs_.end(), [&](const auto& rejected) {
+                    return rejected.first == tabs.Tabs[i].Index &&
+                        GameText::FoldCase(GameText::TrimSpaces(rejected.second)) ==
+                        GameText::FoldCase(GameText::TrimSpaces(tabs.Tabs[i].Name));
+                }))
+                skipped.push_back(i);
+        const int index = GameText::SelectTabletStashTab(names, stashTabName_, skipped);
         return index < 0 ? nullptr : &tabs.Tabs[static_cast<size_t>(index)];
     }
-    // A walked Tablets pane as TabletReforgeGuards::TabletTabSelection compares it.
+    // No tab to work in (SelectedTabletTab gave none); every case waits with a line, which the step's
+    // watchdog bounds. The setting names a tab the stash does not list: a line naming it. A tab was
+    // already rejected (the host's list on this frame lacks the next candidate; the stop when none is left
+    // is decided at the rejection, on the list that proved it): the rejection's line. Else no tab is named
+    // like Tablets or Fragments.
+    void NoTabletTab() {
+        if (GameText::TabNameConfigured(stashTabName_)) {
+            status_ = Msg::TrF("status_configured_tab_missing",
+                { { "name", std::string(GameText::TrimSpaces(stashTabName_)) } });
+            return;
+        }
+        if (!rejectedTabs_.empty()) {
+            status_ = Msg::TrF("status_tab_not_fragment", { { "tab", rejectedTabs_.back().second } });
+            return;
+        }
+        status_ = Msg::TrF(kNoTabletTabStatus);
+    }
+    // A walked Tablets pane as TabletReforgeGuards::TabletTabSelection compares it: the tab's own page
+    // area and subtab row. Not the outer pages_container (`panel`): live 1.0 reads show it is one element
+    // for every stash tab, so before 1.1.5 the latch accepted any Fragment tab's pane while the host could
+    // not tell the shown tab.
     static TabletReforgeGuards::TabletPaneId PaneIdOf(const TabletStashTargets& targets) {
-        return {targets.panel.address, targets.subtabRow};
+        return {targets.pageArea, targets.subtabRow};
     }
     // The host does not report another stash tab shown (its "cannot tell" leaves it to the walk:
     // TabletReforgeGuards::TabletTabNotRefused).
@@ -1711,7 +1764,11 @@ class TabletReforgeController {
         std::vector<BenchNode> nodes;
         int budget = 8000;
         stashWalkAt_ = Clock::now();
+        walkDepthCut_ = 0;
         ReadUi(c, c->Ui.GetGameUiRoot(), -1, 0, budget, nodes);
+        // The pixel floors follow the game window's height (UiScaleForHeight).
+        const float uiScale = UiScaleForHeight(static_cast<float>(height_));
+        lastStashWalk_ = {nodes.size(), budget, walkDepthCut_, uiScale};
         // The host cannot tell the shown tab: the subtab is picked strictly (never a stash tab button or
         // list entry the host reports; with a tab named like it, a lone candidate must lie in the subtab
         // row, its other button may be unreported), and once a pane is latched this visit only that pane
@@ -1722,43 +1779,67 @@ class TabletReforgeController {
         const auto stashTabButtons = StashTabButtonsOnScreen(tabs);
         std::optional<StrictSubtabPick> strict;
         if (hostCannotTell) strict = StrictSubtabPick{stashTabButtons, StashTabNamedLikeTabletsSubtab(tabs)};
-        stashTargets_ = budget > 0 ? DiscoverTabletStash(nodes, strict) : std::nullopt;
+        stashTargets_ = budget > 0 ? DiscoverTabletStash(nodes, strict, uiScale, stashTabButtons) : std::nullopt;
         if (stashTargets_ && hostCannotTell && !tabSelection_.Accepts(PaneIdOf(*stashTargets_))) {
             stashTargets_.reset();
             lastTabletWalk_ = TabletWalk::OtherPane;
+            KeepFailedStashWalk(nodes, budget);
             return false;
         }
-        if (stashTargets_) { subtabClicks_.Reset(); lastTabletWalk_ = TabletWalk::Targets; return true; }
+        if (stashTargets_) {
+            subtabClicks_.Reset(); lastTabletWalk_ = TabletWalk::Targets; failedStashWalk_.clear();
+            return true;
+        }
         // Another subtab of the Fragment tab is shown (its Tablets pane is hidden, so not walked): its
         // Tablets subtab button, next to the Fragments one, never on a stash tab button the host names
         // (a user's tabs may be named so). SelectTabletsSubtab clicks it. A walk that shows the Tablets
         // pane but found no targets (a control not drawn yet) gives none: that subtab is already shown.
         if (budget > 0) {
-            tabletsSubtabButton_ = TabletsSubtabButtonToSelect(nodes, stashTabButtons);
+            tabletsSubtabButton_ = TabletsSubtabButtonToSelect(nodes, stashTabButtons, uiScale);
             lastTabletWalk_ = tabletsSubtabButton_ ? TabletWalk::SubtabButton
-                : (TabletsPaneShown(nodes) ? TabletWalk::PaneOnly : TabletWalk::NoPane);
+                : (TabletsPaneShown(nodes, uiScale, stashTabButtons) ? TabletWalk::PaneOnly : TabletWalk::NoPane);
             if (tabletsSubtabButton_ && hostCannotTell &&
                 !tabSelection_.AcceptsSubtabRow(ParentAddress(nodes, *tabletsSubtabButton_))) {
                 tabletsSubtabButton_.reset();
                 lastTabletWalk_ = TabletWalk::OtherPane;
             }
         }
-        // The full UI-text dump: only while the user records a debug capture, once per cycle start.
+        KeepFailedStashWalk(nodes, budget);
+        // The full UI-text dump: only while the user records a debug capture, once per cycle start (and
+        // again with the last failing walk when the cycle stops: Stop).
         if (!writeDiagnostic ||
             !TabletReforgeGuards::ShouldWriteDiscoveryDump(debugRecording_, stashDiscoveryWritten_)) return false;
         stashDiscoveryWritten_ = true;
+        WriteStashDiscoveryDump(directory, nodes, budget, "failed", lastStashWalk_, lastTabletWalk_);
+        return false;
+    }
+    // A walk without Tablet stash targets, kept while a recording runs (written at the stop) with its own
+    // figures and verdict (lastTabletWalk_ is set before this is called).
+    void KeepFailedStashWalk(const std::vector<BenchNode>& nodes, int budget) {
+        if (!debugRecording_) return;
+        failedStashWalk_ = nodes;
+        failedStashWalkBudget_ = budget;
+        failedStashWalkStats_ = lastStashWalk_;
+        failedStashWalkVerdict_ = lastTabletWalk_;
+    }
+    // config/tablet-stash-discovery.txt: every walked node (index, parent, control name, text, rect), with
+    // what the walk found and how it was cut.
+    void WriteStashDiscoveryDump(const std::filesystem::path& directory, const std::vector<BenchNode>& nodes,
+                                 int budget, const char* when, const StashWalkStats& stats,
+                                 TabletReforgeGuards::TabletWalk verdict) const {
         try {
             std::filesystem::create_directories(directory / "config");
             std::ofstream out(directory / "config" / "tablet-stash-discovery.txt", std::ios::trunc);
-            out << "TabletReforge " << PluginVersion() << " stash discovery failed; nodes=" << nodes.size()
-                << "; remaining_budget=" << budget << '\n';
+            out << "TabletReforge " << PluginVersion() << " stash discovery " << when << "; nodes=" << nodes.size()
+                << "; remaining_budget=" << budget << "; depth_cut=" << stats.depthCut
+                << "; ui_scale=" << stats.uiScale << "; walk=" << TabletWalkName(verdict)
+                << "; client=" << width_ << 'x' << height_ << '\n';
             for (size_t i = 0; i < nodes.size(); ++i) {
                 const auto& n = nodes[i];
                 out << i << " parent=" << n.parent << " [" << n.name << "] [" << n.text << "] "
                     << n.x << ',' << n.y << ' ' << n.w << 'x' << n.h << '\n';
             }
         } catch (...) {}
-        return false;
     }
     // A walk of the Tablet stash UI may run now: never sooner than kStashRewalkMs after the last one,
     // whichever step walked (a walk on every frame would trip the host's DrawUI watchdog).
@@ -2469,10 +2550,36 @@ class TabletReforgeController {
             case TabletTabStep::StopUnknownNoClick:
                 Stop(Msg::TrF("stop_tab_unknown_unclickable"));
                 return false;
+            case TabletTabStep::StopNotOnScreen:
+                Stop(Msg::TrF("stop_tab_not_on_screen", { { "tab", tabletTab.Name } }));
+                return false;
+            case TabletTabStep::NoTabletsSubtab:
+                // The host shows this tab and the walks found no Tablets subtab in it: not the Fragment
+                // stash tab. A tab the setting names: the stop naming it. Automatic: the next tab named
+                // like Tablets or Fragments is tried (SelectedTabletTab skips this one), a fresh visit.
+                if (GameText::TabNameConfigured(stashTabName_)) {
+                    Stop(Msg::TrF("stop_tab_no_tablets_subtab", { { "tab", tabletTab.Name } }));
+                    return false;
+                }
+                rejectedTabs_.emplace_back(tabletTab.Index, tabletTab.Name);
+                // No candidate left on the list that proved this one wrong: the stop naming it now.
+                if (!SelectedTabletTab(tabs)) {
+                    Stop(Msg::TrF("stop_tab_no_tablets_subtab", { { "tab", tabletTab.Name } }));
+                    return false;
+                }
+                tabSelection_.Reset();
+                stashTargets_.reset();
+                tabletsSubtabButton_.reset();
+                lastTabletWalk_ = TabletWalk::Unjudged;
+                status_ = Msg::TrF("status_tab_not_fragment", { { "tab", tabletTab.Name } });
+                return false;
             case TabletTabStep::Wait: case TabletTabStep::Walk:
                 break;
         }
-        status_ = Msg::TrF("status_wait_tablets_subtab");
+        // The pane is shown but a control it needs was not recognized (PaneOnly): the page controls'
+        // line, not the subtab's (that subtab is the one shown).
+        status_ = lastTabletWalk_ == TabletWalk::PaneOnly ? Msg::TrF("status_wait_page_controls")
+                                                         : Msg::TrF("status_wait_tablets_subtab");
         return false;
     }
     // What a step that timed out was waiting for (kStepTimeoutMs with the game in front): a key.
@@ -2717,7 +2824,7 @@ class TabletReforgeController {
             ReleaseScanFlags();
             stashActionAt_ = now;
             const auto* tabletTab = SelectedTabletTab(tabs);
-            if (!tabletTab) { status_ = Msg::TrF(kNoTabletTabStatus); return; }
+            if (!tabletTab) { NoTabletTab(); return; }
             if (!TabletTabReady(c, tabs, *tabletTab, directory, now, false)) return;
             switch (TabletReforgeGuards::AfterStashOpened(stashStartChecked_, stashResumeForDeposit_)) {
                 case TabletReforgeGuards::StashOpenedNext::StartChecks:
@@ -2770,7 +2877,7 @@ class TabletReforgeController {
             // The stash is open: the stash-object scan is not needed until it closes again.
             ReleaseScanFlags();
             const auto* tabletTab = SelectedTabletTab(tabs);
-            if (!tabletTab) { status_ = Msg::TrF(kNoTabletTabStatus); return; }
+            if (!tabletTab) { NoTabletTab(); return; }
             if (!TabletTabReady(c, tabs, *tabletTab, directory, now, true)) return;
             RunStartChecks(c, now);
             return;
@@ -3589,6 +3696,11 @@ public:
     // The SDK call a refused Start found missing (nullptr: none), for the plugin's log line.
     const char* MissingHostCapability() const { return missingCapability_; }
     void Stop(Msg::Line reason) {
+        // A recording keeps the last walk that found no Tablet stash targets: written now, at the stop.
+        if (debugRecording_ && !failedStashWalk_.empty() && !pluginDirectory_.empty())
+            WriteStashDiscoveryDump(pluginDirectory_, failedStashWalk_, failedStashWalkBudget_, "at the stop",
+                                    failedStashWalkStats_, failedStashWalkVerdict_);
+        failedStashWalk_.clear();
         // The user's clipboard comes back only while it still holds the game's copy.
         SettleClipboardSnapshot();
         hoverPaused_ = false; tooltipAbsent_ = false; pendingCleared_ = false;
@@ -3676,6 +3788,7 @@ public:
         subtabClicks_.Reset(); uiClickAborts_.Reset(); subtabClickAt_ = {}; tabletsSubtabButton_.reset();
         lastTabletWalk_ = TabletReforgeGuards::TabletWalk::Unjudged;
         stashDiscoveryWritten_ = false;
+        rejectedTabs_.clear(); failedStashWalk_.clear(); lastStashWalk_ = {};
         RequestStashObjectScan(c);
         const HWND gameWindow = c->Game.GetGameWindow();
         const HWND foreground = ::GetForegroundWindow();
@@ -3696,6 +3809,7 @@ public:
     }
     void Tick(const PluginSDK::Context* c, const std::filesystem::path& directory) {
         ctx_ = c;
+        if (pluginDirectory_ != directory) pluginDirectory_ = directory;
         if (clipboardSettlePending_) ApplyClipboardSettle();   // a stopped check's copy still to come
         RecordDebugSample(c);
         // Every frame of a cycle sees the bag's latest reading first (the memo tells a kept copy from

@@ -2,7 +2,7 @@
 
 A POEFixer plugin for Path of Exile 2 that reforges your **Precursor Tablets** for you. One press
 of **Start automatic cycle** in your hideout takes the tablets of the categories you pick out of your
-stash, reforges them three at a time at the **Reforging Bench** and puts the results back, until no
+stash, reforges them three at a time at the **Forgemaster's Bench** and puts the results back, until no
 trio is left.
 
 ## What the cycle does
@@ -19,13 +19,13 @@ trio is left.
    **Tablets already in your bag when you press Start go back to the stash first**: the scan then
    takes the eligible ones out again with the same checks as every stash tablet (the Sanctified
    check included) and reforges them with the rest.
-3. Closes the stash, opens the Reforging Bench, reforges trios of the same category and rarity and
+3. Closes the stash, opens the Forgemaster's Bench, reforges trios of the same category and rarity and
    takes each result. A result is never reforged again in the same cycle, and a tablet found
    Sanctified stays excluded for the whole cycle wherever it lies.
 4. Goes back to the stash, Ctrl-clicks **every item of your bag** into it and continues with the
    next pages, until no compatible trio remains.
 
-Stand in your hideout with your stash and the Reforging Bench in view, your inventory and other game
+Stand in your hideout with your stash and the Forgemaster's Bench in view, your inventory and other game
 panels closed, before you start. A small status window in the top-left corner of the game shows what
 the cycle is doing while it runs and for a few seconds after it ends.
 
@@ -41,7 +41,7 @@ the cycle is doing while it runs and for a few seconds after it ends.
   category and the page again and checks the tablet again before any click on the stash. A withdrawal
   that may already have reached the game is only confirmed from your bag, never clicked again. The
   time away does not count against a click it is still confirming.
-  **At the Reforging Bench** losing the focus, or opening the POEFixer menu, stops the cycle instead:
+  **At the Forgemaster's Bench** losing the focus, or opening the POEFixer menu, stops the cycle instead:
   take any tablets left in the bench before you start again.
 - It stops instead of guessing: when you move the mouse during a click or while a tablet is checked,
   hold Ctrl, Shift, Alt, the Windows key or any mouse button during a click (other keys are not
@@ -132,8 +132,11 @@ for at least one.
 - *Transfer speed*: how fast the three tablets of a trio are moved from your bag into the bench,
   0 the slowest, 50 the fastest (default 15). The tooltip shows the pause and the click length it
   gives. Stash and bench clicks keep their own steady pace. Lower it if the game misses a tablet.
-- *Tablet stash tab*: the name of the stash tab that holds your tablets. Empty = automatic: a tab
-  named like Tablets (in any game language), else one named like Fragments.
+- *Tablet stash tab*: the name of your Fragment stash tab, the one with the Fragments, Tablets and
+  Trials subtabs; the cycle works in its Tablets subtab. When no tab has this name, the cycle says so
+  and clicks no stash tab and no item. Empty = automatic: a tab named like Tablets (in any game
+  language), else one named like Fragments; when POEFixer can tell which stash tab is shown, a tab that
+  shows no Tablets subtab is skipped, and the cycle stops naming the tab when none is left.
 
 **Keep filters**: per category, the mods whose tablets stay in the stash and are never reforged, and
 how many of them a tablet needs to stay (*Minimum matched*). That is the whole rule: a required-mod

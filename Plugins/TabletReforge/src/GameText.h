@@ -213,24 +213,35 @@ inline std::string_view TrimSpaces(std::string_view text) {
     return text;
 }
 
+// The "Tablet stash tab" setting names a tab: anything but spaces.
+inline bool TabNameConfigured(std::string_view configured) { return !TrimSpaces(configured).empty(); }
+
 // The stash tab the cycle opens, as an index into `names` (the open stash's tab names in tab
-// order), or -1. In this order, the first tab that matches wins:
-//   1. `configured` (the "tablet stash tab name" setting) when set: the tab whose whole name is
-//      it, case-insensitively (Unicode), edge spaces ignored;
-//   2. a tab whose name mentions tablets in any client language (TabNameLooksLikeTablets);
-//   3. a tab whose name contains any language's Fragments word.
+// order), or -1.
+//   - `configured` (the "tablet stash tab name" setting) set: the tab whose whole name is it,
+//     case-insensitively (Unicode), edge spaces ignored; none: -1 (since 1.1.5 the cycle says so
+//     instead of silently working in a tab the automatic choice picks).
+//   - not set (automatic), the first tab that matches, skipping the positions in `skipped` (the tabs this
+//     cycle found to show no Tablets subtab; by tab, not by name, so a tab named like a skipped one is
+//     still tried):
+//       1. a tab whose name mentions tablets in any client language (TabNameLooksLikeTablets);
+//       2. a tab whose name contains any language's Fragments word.
 // Picking the wrong tab can never move an item: every stash click needs the Tablets subtab,
 // found by its localized text, under the active tab (TabletStashDiscovery.h DiscoverTabletStash,
 // TabletReforgeController::Ready).
-inline int SelectTabletStashTab(const std::vector<std::string>& names, std::string_view configured) {
-    const std::string wanted = FoldCase(TrimSpaces(configured));
-    if (!wanted.empty())
+inline int SelectTabletStashTab(const std::vector<std::string>& names, std::string_view configured,
+                                const std::vector<size_t>& skipped = {}) {
+    if (TabNameConfigured(configured)) {
+        const std::string wanted = FoldCase(TrimSpaces(configured));
         for (size_t i = 0; i < names.size(); ++i)
             if (FoldCase(TrimSpaces(names[i])) == wanted) return static_cast<int>(i);
+        return -1;
+    }
+    const auto isSkipped = [&](size_t i) { return std::find(skipped.begin(), skipped.end(), i) != skipped.end(); };
     for (size_t i = 0; i < names.size(); ++i)
-        if (TabNameLooksLikeTablets(names[i])) return static_cast<int>(i);
+        if (TabNameLooksLikeTablets(names[i]) && !isSkipped(i)) return static_cast<int>(i);
     for (size_t i = 0; i < names.size(); ++i)
-        if (TabNameLooksLikeFragments(names[i])) return static_cast<int>(i);
+        if (TabNameLooksLikeFragments(names[i]) && !isSkipped(i)) return static_cast<int>(i);
     return -1;
 }
 

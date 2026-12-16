@@ -29,9 +29,9 @@
 POEFIXER_PLUGIN_INFO(
     "TabletReforge",
     "Tablet Reforge",
-    "1.1.4",
+    "1.1.5",
     "v1sualxD, Omer Faruk ARPA, POEFixer",
-    "Runs the tablet reforge cycle: takes tablets from your stash, reforges trios at the Reforging Bench and puts the results back.")
+    "Runs the tablet reforge cycle: takes tablets from your stash, reforges trios at the Forgemaster's Bench and puts the results back.")
 
 namespace TabletReforgeText {
 const char* EnglishText(const char* key) {

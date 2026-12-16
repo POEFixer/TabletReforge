@@ -445,8 +445,20 @@ inline bool TabletTabNotRefused(int isActive) { return isActive != 0; }
 // What the cycle does with that tab before it goes on (PendingStart, WaitStashOpen): a step of
 // TabletTabSelection. A click that went out waits kTabClickSettleMs after it ended before the walk judges it.
 inline constexpr int kTabClickSettleMs = 600;
+// The host's 1 (the named tab shown) with no Tablets subtab in the walk, neither its pane nor the subtab
+// row (NoPane): the tab is not the Fragment stash tab once kNoPaneProofMs passed over at least
+// kNoPaneProofWalks walks that all said so (a tab just clicked draws its pane within a few frames).
+inline constexpr int kNoPaneProofMs = 1500;
+inline constexpr int kNoPaneProofWalks = 3;
+// The host's 0 (another tab shown) with neither the named tab nor the list toggle on screen to click:
+// the stop once that lasted kTabOffScreenMs (the rects of a stash just opened can come a frame late).
+inline constexpr int kTabOffScreenMs = 1500;
+// Both proofs above (and the -1 wait with nothing to click) count only while the step watches: a gap of
+// more than kProofGapMs between two of its ticks (the stash closed and opened again, a pause with the game
+// behind another window) starts them over, so time nobody watched never proves anything.
+inline constexpr int kProofGapMs = 1000;
 enum class TabletTabStep { Walk, ClickTab, Settle, Wait, Proceed, SelectSubtab, StopNotSelected, StopUnknown,
-                           StopUnknownNoClick };
+                           StopUnknownNoClick, NoTabletsSubtab, StopNotOnScreen };
 // What the walk of the stash interface found: the Tablets pane with every target; the pane shown with a
 // control not drawn yet; another subtab of the Fragment tab shown, with its Tablets subtab button; none
 // of these; or (the host unable to tell, a pane already confirmed) another pane than the confirmed one.
@@ -476,26 +488,45 @@ struct TabletPaneId {
 // toggle reported) before anything was confirmed in the visit - the walk looks, the pane shown goes on.
 // After a confirmation, an unclickable tab can only find the latched pane again. No acceptable pane for
 // kTabClickSettleMs with nothing to click: StopUnknownNoClick (no click counted).
+//
+// 1.1.5: the host's 1 with walks that show no Tablets subtab at all (NoPane) for kNoPaneProofMs over
+// kNoPaneProofWalks walks: NoTabletsSubtab (the named tab is not the Fragment stash tab; the controller
+// tries the next automatic candidate or stops naming the tab). Before, it waited for the step's 20 s
+// watchdog with "Waiting for the Tablets subtab". The host's 0 with nothing to click for kTabOffScreenMs:
+// StopNotOnScreen (before, "Selecting the Tablet stash tab..." until the watchdog, nothing sent).
 class TabletTabSelection {
 public:
     void Reset() {
         clicks_.Reset();
         clickDoneAt_ = {};
         unclickableSince_ = {};
+        noPaneSince_ = {};
+        noPaneWalks_ = 0;
+        lastTick_ = {};
         needClick_ = true;
         confirmed_ = false;
         pane_ = {};
     }
     // Each tick of the step, before any walk. `clickable`: the tab or the list toggle is on screen.
     TabletTabStep Before(int isActive, bool clickable, Clock::time_point now) {
-        if (isActive == -1 && !clickable) {
+        if (lastTick_ != Clock::time_point{} && now - lastTick_ > std::chrono::milliseconds(kProofGapMs)) {
+            unclickableSince_ = {};
+            noPaneSince_ = {};
+            noPaneWalks_ = 0;
+        }
+        lastTick_ = now;
+        if (isActive != 1 && !clickable) {
             if (unclickableSince_ == Clock::time_point{}) unclickableSince_ = now;
         } else {
             unclickableSince_ = {};
         }
+        if (isActive != 1) { noPaneSince_ = {}; noPaneWalks_ = 0; }   // the proof is the host's 1 throughout
         if (isActive == 1) return TabletTabStep::Walk;
         if (isActive == 0) {
             needClick_ = true;   // another tab is shown: only a delivered click may show the latched pane again
+            if (!clickable)
+                return now - unclickableSince_ >= std::chrono::milliseconds(kTabOffScreenMs)
+                    ? TabletTabStep::StopNotOnScreen : TabletTabStep::Settle;
             return clicks_.Exhausted() ? TabletTabStep::StopNotSelected : TabletTabStep::ClickTab;
         }
         if (needClick_) {
@@ -512,6 +543,13 @@ public:
     TabletTabStep After(int isActive, bool clickable, TabletWalk walk, const TabletPaneId& pane,
                         Clock::time_point now) {
         if (isActive == 1) {
+            if (walk == TabletWalk::NoPane) {
+                if (noPaneSince_ == Clock::time_point{}) noPaneSince_ = now;
+                ++noPaneWalks_;
+                return noPaneWalks_ >= kNoPaneProofWalks && now - noPaneSince_ >= std::chrono::milliseconds(kNoPaneProofMs)
+                    ? TabletTabStep::NoTabletsSubtab : TabletTabStep::Wait;
+            }
+            if (walk != TabletWalk::Unjudged) { noPaneSince_ = {}; noPaneWalks_ = 0; }
             if (walk == TabletWalk::Targets) { Latch(pane); return TabletTabStep::Proceed; }
             return walk == TabletWalk::SubtabButton ? TabletTabStep::SelectSubtab : TabletTabStep::Wait;
         }
@@ -562,7 +600,8 @@ private:
         needClick_ = false;
     }
     AttemptBudget clicks_;
-    Clock::time_point clickDoneAt_{}, unclickableSince_{};
+    Clock::time_point clickDoneAt_{}, unclickableSince_{}, noPaneSince_{}, lastTick_{};
+    int noPaneWalks_ = 0;
     bool needClick_ = true, confirmed_ = false;
     TabletPaneId pane_;
 };

@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.1.5
+
+- The cycle no longer waits at the stash with "Waiting for the Tablets subtab of the selected stash tab"
+  while the Tablets subtab is shown. With the stash tab list expanded beside the stash and a stash tab
+  named with a single digit from 1 to 6, the plugin counted that list as a seventh page button of the
+  Tablets subtab, never found the subtab's controls and stopped after 20 seconds. The page buttons and
+  the category buttons are now taken only from the Tablets subtab itself, so the tab list, its tab names
+  and anything else on screen beside the stash no longer count.
+- A stash tab you named "Tablets" in the expanded tab list is never taken for the Tablets subtab.
+- With the Trials subtab of your Fragment stash tab shown, the cycle now clicks the Tablets subtab instead
+  of waiting.
+- While POEFixer cannot tell which stash tab is shown, the cycle keeps to the Tablets subtab of the tab it
+  clicked: the Tablets subtab of another Fragment stash tab is no longer taken for it.
+- The Tablets subtab is found in game windows under about 680 pixels high too: its size checks follow the
+  window height.
+- A category of the Tablets subtab counts even when the game draws it without its number, so the cycle
+  never clicks the category next to the one it means.
+- "Tablet stash tab" setting: type the name of your Fragment stash tab, the one with the Fragments,
+  Tablets and Trials subtabs. A name no tab has now holds the cycle with a line saying so (it stops after
+  20 seconds), instead of the cycle quietly working in another tab.
+- Automatic choice (the setting empty), when POEFixer can tell which stash tab is shown: a tab named like
+  Tablets that has no Tablets subtab, such as a normal tab where you keep tablets, is skipped and the next
+  tab named like Tablets or Fragments is tried;
+  when none is left, the cycle stops after about 2 seconds with a line naming the tab, instead of waiting
+  20 seconds.
+- When your Tablet stash tab is not on screen and the tab list cannot be opened to click it, the cycle
+  stops after about 2 seconds with a line saying so instead of waiting 20 seconds.
+- When the Tablets subtab is shown but its controls are not recognized yet, the status line now says it
+  waits for the page controls, instead of asking you to select the subtab you already see.
+- The bench is called the Forgemaster's Bench in every text, as in Path of Exile 2 1.0.
+- Diagnostics: a recording now also writes the last stash walk that failed when the cycle stops
+  (config/tablet-stash-discovery.txt), and each sample lists the cycle's last stash walk (its size, what
+  the size limits cut, the window size) and the tabs the automatic choice skipped.
+
 ## 1.1.4
 
 - Path of Exile 2 1.0: the tablet and bench names and the tablet mod list are regenerated from the 1.0 game data in all ten languages.
