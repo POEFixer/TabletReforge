@@ -1,6 +1,6 @@
 # Tablet Reforge
 
-Current version: 1.1.5
+Current version: 1.1.6
 
 Requires POE2Fixer 366 or newer.
 

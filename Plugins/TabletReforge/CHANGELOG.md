@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.6
+
+- Path of Exile 2 patch 1.0.1: the list of the game's tablet modifiers follows the patch (new: "Cannot be applied to Hunting Grounds").
+
 ## 1.1.5
 
 - The cycle no longer waits at the stash with "Waiting for the Tablets subtab of the selected stash tab"

@@ -8,7 +8,7 @@
 namespace TabletReforge::GameTextData {
 
 // Every tablet mod Id (Domain 36) of the game version, sorted (byte order) for a binary search.
-inline constexpr std::array<std::string_view, 135> kTabletModIds{{
+inline constexpr std::array<std::string_view, 137> kTabletModIds{{
     "TowerAbyss4AdditionalChance",
     "TowerAbyssAdditionalChance",
     "TowerAbyssDepthsChance",
@@ -143,6 +143,8 @@ inline constexpr std::array<std::string_view, 135> kTabletModIds{{
     "UniqueMapsAddIrridiationWhenCompleting",
     "UniqueRitualTributeCostIncrease",
     "UniqueRitualUnlimitedRerolls",
+    "UniqueTabletConquerorsCannotBeUsedOnHuntingGroundsExplicit",
+    "UniqueTabletConquerorsCannotBeUsedOnHuntingGroundsImplicit",
     "UniqueTowerBreachDensityIncrease",
 }};
 
