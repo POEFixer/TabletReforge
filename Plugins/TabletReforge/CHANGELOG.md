@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.7
+
+- The bench is found in game windows higher than about 1520 pixels (2560x1600, 4K).
+- The cycle no longer stops when the stash or the bench opens during a click, when a returned tablet switches the stash's subtab, or when a result is identical to a tablet still planned.
+- Start works after you stopped a cycle with the POEFixer menu open. Without a character in the game it says what is missing.
+- Your categories and keep filters are no longer lost when the settings file is locked or damaged at the start.
+- A Forgemaster's Bench window the plugin does not recognise is named as such, instead of asking you to close your inventory.
+- Tablets returned to the stash are no longer left out of later passes of the same cycle.
+- Ctrl or the left mouse button no longer stays pressed when POEFixer pauses the plugin in the middle of a click.
+- The bonus list names every tablet modifier of the game. Transfer speed 0 is slower than 1 again.
+
 ## 1.1.6
 
 - Path of Exile 2 patch 1.0.1: the list of the game's tablet modifiers follows the patch (new: "Cannot be applied to Hunting Grounds").

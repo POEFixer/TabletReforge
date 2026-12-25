@@ -9,12 +9,12 @@
 namespace TabletReforge {
 using TabletHelper::ClassifyFromText;
 
-// POE2's Tablet tab has eight tablet categories followed by a non-tablet
-// control. Keep this list in the order confirmed from the user's stash UI.
+// The Tablet stash's eight tablet categories in the order the game draws them (confirmed in the user's
+// stash UI); Unique Tablets follows as the ninth square (kTabletCategorySquares).
 inline constexpr std::array<const char*, 8> StashCategoryOrder{
     "Irradiated", "Ritual", "Expedition", "Delirium",
     "Breach", "Abyss", "Temple", "Overseer"};
-// The category squares the Tablets subtab draws: the eight above and Unique Tablets last
+// The category squares the Tablets subtab draws: the eight above and Unique Tablets
 // (FragmentStashTabSubStashGroup TabletsPrecursor .. TabletsUnique; nine in the live 1.0 reads). A walk with
 // another count gives no targets: with a square missing, every later category would move one place.
 inline constexpr size_t kTabletCategorySquares = StashCategoryOrder.size() + 1;
@@ -162,15 +162,6 @@ inline bool IsNumericText(const std::string& text) {
     });
 }
 
-// The game's UI scale for the pixel floors below: the game window's client height over 1080, the height
-// the floors were measured at (the stash UI grows and shrinks with the window height). The floors were
-// absolute before 1.1.5, so a window under about 680 px high never found the pane (live 1.0 read at
-// 800x600, 2026-12-16: the page area 354 px wide against a 400 px floor). Not a finite positive height: 1.
-inline float UiScaleForHeight(float clientHeight) {
-    return std::isfinite(clientHeight) && clientHeight > 0.f ? clientHeight / 1080.f : 1.f;
-}
-inline float UsableScale(float scale) { return std::isfinite(scale) && scale > 0.f ? scale : 1.f; }
-
 // The Tablets pane's page area: a `pages_container` of the stash's size below the UI root.
 inline bool TabletPagesPanelShape(const BenchNode& node, float scale = 1.f) {
     const float s = UsableScale(scale);
@@ -188,12 +179,11 @@ inline bool TabletGridCellsSquare(const BenchNode& node) {
 }
 
 // The category buttons of a pane: squares of about one cell, centred 1 to 3.5 cells above the grid,
-// inside the page area `panelIndex`, sorted by x. The category row, the page buttons and the Tablets
-// subtab are descendants of the outer pages_container (live 1.0 read, 2026-12-16). A square counts
-// whether or not its counter is drawn (before 1.1.5 only a square with a numeric counter did, so a
-// category shown without one would have moved every later category one place). Squares within a third
-// of a cell are one control (the button and a child drawn over it); the first walked, the outer one, is
-// kept. Two categories lie more than a cell apart.
+// inside the page area `panelIndex`, sorted by x (the category row, the page buttons and the Tablets
+// subtab are descendants of the outer pages_container: live 1.0 read, 2026-12-16). A square counts
+// whether or not its counter is drawn: skipping one would move every later category one place. Squares
+// within a third of a cell are one control (the button and a child drawn over it); the first walked, the
+// outer one, is kept. Two categories lie more than a cell apart.
 inline std::vector<BenchNode> CategorySquares(const std::vector<BenchNode>& nodes, size_t panelIndex,
                                               const BenchNode& grid, float cell) {
     std::vector<BenchNode> squares;
@@ -223,7 +213,7 @@ inline bool NodeCentreInRect(const BenchNode& node, const UiRect& rect) {
     const float cx = node.CenterX(), cy = node.CenterY();
     return cx >= rect.x && cx < rect.x + rect.w && cy >= rect.y && cy < rect.y + rect.h;
 }
-// The stash tab buttons and tab list entries the host reports on screen (and its tab list toggle): a
+// The stash tab buttons and tab list entries the host reports on screen, and its tab list toggle: a
 // walked control on one of them is never taken for a subtab of the Fragment tab (a user may name tabs
 // "Tablets" or "Fragments"). A rect the host reports off screen (the entry of a collapsed tab list) is no
 // drawn control, so it never hides one.
@@ -234,8 +224,6 @@ inline std::vector<UiRect> StashTabButtonsOnScreen(const PluginSDK::StashTabList
     if (tabs.Toggle.OnScreen) rects.push_back({tabs.Toggle.X, tabs.Toggle.Y, tabs.Toggle.W, tabs.Toggle.H});
     return rects;
 }
-// The node is one of the stash tab buttons or tab list entries the host reports (a user may name a stash
-// tab like a subtab of the Fragment tab).
 inline bool OnStashTabButton(const BenchNode& node, const std::vector<UiRect>& stashTabButtons) {
     return std::any_of(stashTabButtons.begin(), stashTabButtons.end(),
                        [&](const UiRect& tab) { return NodeCentreInRect(node, tab); });
@@ -281,18 +269,17 @@ inline bool StashTabNamedLikeTabletsSubtab(const PluginSDK::StashTabList& tabs) 
 }
 
 // How DiscoverTabletStash picks the shown pane's Tablets subtab. The host tells the shown tab (its 1 or
-// 0): no StrictSubtabPick, the pick is the original one (LastTabletsLabelButton). The host cannot tell
-// (-1): FindShownTabletsSubtab with the host's on-screen tab rects and whether a tab is named like the
-// subtab (StashTabNamedLikeTabletsSubtab).
+// 0): no StrictSubtabPick, the plain pick (LastTabletsLabelButton). The host cannot tell (-1):
+// FindShownTabletsSubtab with the host's on-screen tab rects and whether a tab is named like the subtab
+// (StashTabNamedLikeTabletsSubtab).
 struct StrictSubtabPick {
     std::vector<UiRect> stashTabButtons;
     bool tabNamedLikeSubtab = false;
 };
 
-// The original pick: the parent of the LAST label whose text IS the game's localized Tablets subtab text,
+// The plain pick: the parent of the LAST label whose text IS the game's localized Tablets subtab text,
 // wider than 70 and taller than 22 px (at 1080 px, `scale`) and centred above `aboveY` (index into
-// `nodes`). `within`: only labels below that node count (DiscoverTabletStash asks inside its page area
-// first). A button on one of `stashTabButtons` (the host's on-screen tab rects) never counts.
+// `nodes`). `within`: only labels below that node count. A button on one of `stashTabButtons` never counts.
 inline std::optional<size_t> LastTabletsLabelButton(const std::vector<BenchNode>& nodes, float aboveY,
                                                     float scale = 1.f, std::optional<size_t> within = std::nullopt,
                                                     const std::vector<UiRect>& stashTabButtons = {}) {
@@ -310,15 +297,12 @@ inline std::optional<size_t> LastTabletsLabelButton(const std::vector<BenchNode>
     return found;
 }
 
-// The strict pick (the host unable to tell the shown tab): the Tablets subtab button of a shown Tablets
-// pane, the parent of a label whose text IS the game's localized Tablets subtab text (any client
-// language), wider than 70 and taller than 22 px, centred above `aboveY` (two cells above the grid), and
-// never on a stash tab button or tab list entry the host reports (`stashTabButtons`). One button per place
-// (the last one walked). One place is the subtab, unless `requireSubtabRow` (a user's tab is named like
-// it: StashTabNamedLikeTabletsSubtab), when it must lie in the subtab row too. Of several places, the ones
-// in the subtab row (a Fragments subtab beside it, BesideSubtab) count, and the lowest of those wins (the
-// stash's own tab buttons lie above that row); several without a Fragments subtab beside any, or two
-// lowest at one height, are ambiguous: none. Index into `nodes`.
+// The strict pick: the same labels and button bounds as the plain one, never on a stash tab button or tab
+// list entry the host reports. One button per place (the last one walked). A single place is the subtab,
+// unless `requireSubtabRow` (a user's tab is named like it), when it must lie in the subtab row too (a
+// Fragments subtab beside it, BesideSubtab). Of several places the lowest one in a subtab row wins (the
+// stash's own tab buttons lie above that row); none in such a row, or two lowest at one height, are
+// ambiguous: none. Index into `nodes`.
 inline std::optional<size_t> FindShownTabletsSubtab(const std::vector<BenchNode>& nodes,
                                                     const std::vector<UiRect>& stashTabButtons, float aboveY,
                                                     bool requireSubtabRow = false, float scale = 1.f,
@@ -358,11 +342,9 @@ inline uintptr_t ParentAddress(const std::vector<BenchNode>& nodes, const BenchN
         ? nodes[static_cast<size_t>(node.parent)].address : 0;
 }
 
-// Discover controls from the live UI tree and geometry. We don't depend on
-// the hideout position, and the pixel floors follow the window height (`scale`: UiScaleForHeight).
-// The ninth icon (Unique Tablets) is deliberately excluded because it is not one of the eight tablet
-// categories the cycle reforges. `strict`: the host cannot tell the shown tab (StrictSubtabPick); none:
-// the original subtab pick.
+// The shown Tablets pane's controls, from the live UI tree and geometry (never a fixed position; the
+// pixel floors follow the window height, `scale`: UiScaleForHeight). `strict`: the host cannot tell the
+// shown tab (StrictSubtabPick); none: the plain subtab pick.
 inline std::optional<TabletStashTargets> DiscoverTabletStash(
     const std::vector<BenchNode>& nodes, const std::optional<StrictSubtabPick>& strict = std::nullopt,
     float scale = 1.f, const std::vector<UiRect>& stashTabButtons = {}) {
@@ -379,8 +361,8 @@ inline std::optional<TabletStashTargets> DiscoverTabletStash(
         }
         if (grids.empty()) continue;
 
-        // Prefer the innermost 12x8 rectangle. Several nested UI controls can
-        // share its bounds, so the actual tablet cells below disambiguate it.
+        // The candidate with the most tablet cells below it, then the smallest: nested UI controls
+        // share the grid's bounds.
         std::optional<size_t> gridIndex;
         size_t bestCellCount = 0;
         float bestArea = (std::numeric_limits<float>::max)();
@@ -412,17 +394,16 @@ inline std::optional<TabletStashTargets> DiscoverTabletStash(
         current.grid = grid;
         current.cellSize = cell;
 
-        // The category buttons (CategorySquares) and the page buttons below are taken only inside this page
-        // area: taken from the whole walk, the expanded stash tab list beside the stash counted as a seventh
-        // page button (a tab named "1" to "6" put its list's container, centred one cell above the grid,
-        // among the pages), and the pane was never found ("Waiting for the Tablets subtab" until the step
-        // stopped; live 1.0 read, 2026-12-16).
+        // The category buttons and the page buttons below are taken only inside this page area: in the
+        // whole walk the expanded stash tab list beside the stash counts as a seventh page button (a tab
+        // named "1" to "6" puts its list's container, centred one cell above the grid, among the pages),
+        // and the pane is never found (live 1.0 read, 2026-12-16).
         current.categories = CategorySquares(nodes, panelIndex, grid, cell);
         if (current.categories.size() != kTabletCategorySquares) continue;
         current.categories.resize(StashCategoryOrder.size());   // Unique Tablets, the last, is not reforged
 
-        // Page numbers are children of the clickable page buttons, inside this page area (above). Deduplicate
-        // the selected-page overlay by screen position, not transient address.
+        // Page numbers are children of the clickable page buttons. Deduplicate the selected-page overlay
+        // by screen position, not transient address.
         for (size_t i = 0; i < nodes.size(); ++i) {
             const auto& label = nodes[i];
             if (label.parent < 0 || label.text.size() != 1 || label.text[0] < '1' || label.text[0] > '6' ||
@@ -445,10 +426,8 @@ inline std::optional<TabletStashTargets> DiscoverTabletStash(
             [](const auto& a, const auto& b) { return a.CenterX() < b.CenterX(); });
         if (current.pages.size() != 6) continue;
 
-        // Only a tablet with a numeric use-count label is occupied. The game
-        // creates square UI controls for empty cells too, so counting every
-        // square made the UI appear to contain 96 items even when one slot was
-        // empty. The label is a child of the actual tablet cell in POEFixer's UI.
+        // Only a tablet with a numeric use-count label is occupied: the game creates square UI controls
+        // for empty cells too. The label is a child of the tablet's own cell.
         std::set<std::pair<int, int>> slots;
         for (size_t i = 0; i < nodes.size(); ++i) {
             const auto& label = nodes[i];
@@ -464,15 +443,12 @@ inline std::optional<TabletStashTargets> DiscoverTabletStash(
             current.occupiedSlots.push_back({x, y, tile});
         }
 
-        // The Tablet subtab is a fixed sibling control above the category row. Its label is
-        // the game's localized "Tablets" subtab name (any client language, exact match); while the
-        // host cannot tell the shown tab, a stash tab button or tab list entry named so is never taken
-        // for it (FindShownTabletsSubtab). A stash tab other than the Fragment tab has no such subtab,
-        // so no candidate is kept and no stash click can follow (TabletReforgeController::Ready).
-        // On 1.0 the subtab row lies inside this page area (live read 2026-12-16): a label there is taken
-        // first, so a user's stash tab named like the subtab in the expanded tab list (walked after the
-        // pane) is not the pick; only a page area without one (its label unread on this walk) falls back to
-        // the whole walk, where a button on a tab rect the host reports (`stashTabButtons`) never counts.
+        // The Tablets subtab lies above the category row. A stash tab other than the Fragment tab has no
+        // such subtab, so no candidate is kept and no stash click can follow
+        // (TabletReforgeController::Ready). On 1.0 the subtab row lies inside this page area (live read
+        // 2026-12-16): a label there is taken first, so a user's stash tab named like the subtab in the
+        // expanded tab list (walked after the pane) is not the pick; only a page area without one (its
+        // label unread on this walk) falls back to the whole walk.
         const float aboveY = grid.y - cell * 2;
         const auto pickSubtab = [&](std::optional<size_t> within) {
             return strict
@@ -490,9 +466,9 @@ inline std::optional<TabletStashTargets> DiscoverTabletStash(
             if (nodes[static_cast<size_t>(up)].name == "pages_container") { current.pageArea = nodes[static_cast<size_t>(up)].address; break; }
         if (nodes[*gridIndex].name == "pages_container") current.pageArea = nodes[*gridIndex].address;
 
-        // Same tab may contain nested pages_container controls. Keep the
-        // candidate with the most concrete occupied tiles; ambiguity is an
-        // error because clicking the wrong grid can move unrelated items.
+        // The tab may contain nested pages_container controls. Keep the candidate with the most occupied
+        // tiles; a tie at another place gives no targets, because clicking the wrong grid can move
+        // unrelated items.
         if (!found || current.occupiedSlots.size() > found->occupiedSlots.size()) found = std::move(current);
         else if (current.occupiedSlots.size() == found->occupiedSlots.size() &&
             !SameControl(current.grid, found->grid)) return std::nullopt;
@@ -501,15 +477,12 @@ inline std::optional<TabletStashTargets> DiscoverTabletStash(
 }
 
 // The Fragment stash tab's Tablets subtab button while another subtab of that tab (Fragments, Trials) is
-// shown. DiscoverTabletStash finds nothing then (the Tablets pane, its grid and its buttons are hidden,
-// and a walk reads visible nodes only), and nothing else would ever select the subtab. The button is
-// found from the subtab row alone, every client language: a button (the parent of a label whose text IS
-// the game's Tablets subtab text) beside, in the same row and of the same height, a button labelled
-// exactly with the game's Fragments subtab text, and neither lying on a stash tab button the host
-// reports (`stashTabButtons`: a user may name stash tabs "Tablets" and "Fragments"). One such Tablets
-// button, else none (two at different places are ambiguous: no click). The cycle compares the button's
-// subtab row (ParentAddress) with the confirmed pane's (TabletTabSelection::AcceptsSubtabRow): the
-// selected and the other subtab buttons may be different elements of that row.
+// shown. DiscoverTabletStash finds nothing then (the pane is hidden, and a walk reads visible nodes only),
+// and nothing else would ever select the subtab. The button is found from the subtab row alone: a Tablets
+// subtab button with a Fragments one beside it, neither on a stash tab button the host reports
+// (`stashTabButtons`). Two at different places are ambiguous: none, no click. The cycle compares the
+// button's subtab row (ParentAddress) with the confirmed pane's (TabletTabSelection::AcceptsSubtabRow),
+// not the button itself: the selected and the other subtab buttons may be different elements of that row.
 inline std::optional<BenchNode> FindTabletsSubtabButton(const std::vector<BenchNode>& nodes,
                                                         const std::vector<UiRect>& stashTabButtons,
                                                         float scale = 1.f) {
@@ -525,17 +498,13 @@ inline std::optional<BenchNode> FindTabletsSubtabButton(const std::vector<BenchN
     return found;
 }
 
-// The walk shows the Tablets pane: a page area (TabletPagesPanelShape) with a 12x8 grid below it, the
-// two shapes DiscoverTabletStash starts from, more category squares above that grid than the Trials
-// subtab has (CategorySquares; nine on 1.0, fewer while the row is drawing), and the Fragment tab's
-// Tablets subtab: its label inside that page area
-// (where 1.0 draws the subtab row) or, elsewhere, beside the Fragments subtab on no stash tab button the
-// host reports (FindTabletsSubtabButton). Such a walk can fail to give targets for other reasons (a page
-// button not drawn yet, a republish): the Tablets subtab is then the one shown, and clicking it would only
-// restart the navigation (TabletsSubtabButtonToSelect). Live 1.0 reads (2026-12-16): the Trials subtab
-// shows a 12x8 grid in the same page area but only two category squares, and a Map stash tab sixteen
-// squares (tiers I to XVI) over its own 12x8 grid but no subtab row. Before 1.1.5 both read as the Tablets
-// pane: with Trials shown its Tablets subtab was never clicked, and another tab never read as "no pane".
+// The walk shows the Tablets pane, even when it gives no targets (a page button not drawn yet, a
+// republish): a page area with a 12x8 grid below it, more category squares above that grid than the Trials
+// subtab has (nine on 1.0, fewer while the row is drawing), and the Fragment tab's Tablets subtab: its label
+// inside that page area (where 1.0 draws the subtab row) or, elsewhere, beside the Fragments subtab
+// (FindTabletsSubtabButton). All of these are needed (live 1.0 reads, 2026-12-16): the Trials subtab shows a
+// 12x8 grid in the same page area with two category squares, and a Map stash tab sixteen squares (tiers I
+// to XVI) over its own 12x8 grid but no subtab row.
 inline bool TabletsPaneShown(const std::vector<BenchNode>& nodes, float scale = 1.f,
                              const std::vector<UiRect>& stashTabButtons = {}) {
     std::optional<bool> subtabRow;   // FindTabletsSubtabButton, computed once when needed
@@ -556,10 +525,9 @@ inline bool TabletsPaneShown(const std::vector<BenchNode>& nodes, float scale = 
 }
 
 // The Tablets subtab button the cycle may click after a walk that found no Tablet stash targets: only
-// while the walk shows the Tablets pane hidden (TabletsPaneShown false: another subtab of the Fragment
-// tab is shown). With the pane shown the subtab row is on screen too, but the subtab is already the
-// selected one: the walk failed for another reason, and the step waits (its clock bounds it) instead of
-// clicking it again.
+// while another subtab of the Fragment tab is shown (TabletsPaneShown false). With the pane shown the
+// subtab is already the selected one and the walk failed for another reason: a click would only restart
+// the navigation, so the step waits (its clock bounds it).
 inline std::optional<BenchNode> TabletsSubtabButtonToSelect(const std::vector<BenchNode>& nodes,
                                                             const std::vector<UiRect>& stashTabButtons,
                                                             float scale = 1.f) {

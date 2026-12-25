@@ -1,8 +1,7 @@
 #pragma once
-// The cycle's status line (and every Stop reason) kept as a lang/en.json key with its {name}
-// arguments, not as finished text: the settings tab and the status window translate it each time
-// they draw it (a language switch re-translates the line on screen), the debug files render the
-// same line in English. SDK-free: tests/LanguageTests.cpp compiles it alone.
+// The cycle's status line (and every Stop reason) as a lang/en.json key with its {name} arguments, not as
+// finished text: the screen translates it at every draw (a language switch re-translates the line shown), the
+// debug files render it in English. SDK-free: tests/LanguageTests.cpp compiles it alone.
 #include <initializer_list>
 #include <memory>
 #include <string>
@@ -11,14 +10,13 @@
 
 namespace TabletReforgeText {
 
-// A key named where it is not looked up yet (a constant, a table): the key itself. Marks the
-// literal for tools/plugin_i18n/gen.py --gate like the SDK's I18n::Key.
+// A key named where it is not looked up yet (a constant, a table): marks the literal for
+// tools/plugin_i18n/gen.py --gate like the SDK's I18n::Key.
 constexpr const char* Key(const char* key) { return key; }
 
 struct Line;
 
-// One {name} argument: a plain text (a number, a file name) or a whole line, translated with the
-// line that names it.
+// One {name} argument: a plain text, or a whole line translated with the line that names it.
 struct Arg {
     Arg(const char* argName, std::string argText) : name(argName), text(std::move(argText)) {}
     Arg(const char* argName, Line argLine);
@@ -35,15 +33,13 @@ struct Line {
 inline Arg::Arg(const char* argName, Line argLine)
     : name(argName), line(std::make_shared<const Line>(std::move(argLine))) {}
 
-// A line translated when it is drawn. Named like the SDK's I18n::TrF on purpose:
-// tools/plugin_i18n/gen.py --gate then checks, as for every TrF call, that the key is in
-// lang/en.json and that the argument names are exactly the text's {placeholders}.
+// Named like the SDK's I18n::TrF on purpose: tools/plugin_i18n/gen.py --gate then checks, as for every TrF
+// call, that the key is in lang/en.json and that the argument names are exactly the text's {placeholders}.
 inline Line TrF(const char* key) { return Line{key, {}}; }
 inline Line TrF(const char* key, std::initializer_list<Arg> args) { return Line{key, std::vector<Arg>(args)}; }
 
-// The line's text: lookup(key) (I18n::Tr on screen, EnglishText in the debug files) with its
-// {name} placeholders filled. As I18n::TrF: an argument the text does not name is ignored, a
-// placeholder without an argument stays "{name}". Nested lines render with the same lookup.
+// lookup(key): I18n::Tr on screen, EnglishText in the debug files. As I18n::TrF: an argument the text does
+// not name is ignored, a placeholder without an argument stays "{name}".
 template <class Lookup>
 std::string Render(const Line& line, const Lookup& lookup, int depth = 0) {
     if (!line.key) return {};
@@ -73,9 +69,8 @@ std::string Render(const Line& line, const Lookup& lookup, int depth = 0) {
     return out;
 }
 
-// The English text of a key (the embedded lang/en.json, lang_en.generated.h), the key itself when
-// it has none: the debug recording and the diagnostics file stay English. Defined once, in
-// TabletReforge.cpp, where the generated header is included.
+// The English text of a key, or the key itself when it has none. Defined once, in TabletReforge.cpp, where
+// lang_en.generated.h is included.
 const char* EnglishText(const char* key);
 
 }  // namespace TabletReforgeText

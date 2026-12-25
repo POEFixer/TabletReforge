@@ -114,8 +114,9 @@ the cycle is doing while it runs and for a few seconds after it ends.
 - Esc stops the cycle only when you press it, also right after the Esc the cycle sends itself (to
   close the stash or the bench), which never stops it.
 - All input goes through the game like your own mouse and keyboard. To give the game the focus at
-  Start, the cycle closes the POEFixer menu with Esc or minimizes the separate POEFixer menu window
-  (never the window that shows the in-game overlay). Nothing else is changed.
+  Start, the cycle minimizes the separate POEFixer menu window (never the window that shows the in-game
+  overlay); a menu open over the game you close yourself with its hotkey, the status line asks for it.
+  Nothing else is changed.
 
 ## Settings
 

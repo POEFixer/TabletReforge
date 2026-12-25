@@ -1,12 +1,12 @@
 #pragma once
 
 // On-screen item rectangles. The host publishes every inventory it knows (the
-// backpack, every stash tab ever opened, the open guild tab, the merchant), but
-// only the inventories currently drawn carry screen geometry: a regular grid has
-// Grid.Valid (its origin and cell size), a special tab (Tablet, currency,
-// fragment, ...) gives each item its own screen rectangle (ScreenValid) because
-// its slots are not laid out on a uniform grid. Entries the host carried over
-// from an earlier scan have neither.
+// backpack, every stash tab ever opened, the open guild tab; a shop only by its id,
+// to a plugin that asks for it), but only the inventories currently drawn carry
+// screen geometry: a regular grid has Grid.Valid (its origin and cell size), a
+// special tab (Tablet, currency, fragment, ...) and a shop give each item its own
+// screen rectangle (ScreenValid). Entries the host carried over from an earlier
+// scan have neither.
 //
 // Order matters: the per-item rectangle first, then grid maths, and grid maths
 // only on an inventory that has no per-item rectangles at all (on a special tab
@@ -23,6 +23,8 @@ struct ScreenRect {
     float y = 0.f;
     float w = 0.f;
     float h = 0.f;
+
+    bool operator==(const ScreenRect&) const = default;
 };
 
 inline bool CenterOnScreen(float x, float y, float w, float h, float displayW, float displayH) {
@@ -33,7 +35,7 @@ inline bool CenterOnScreen(float x, float y, float w, float h, float displayW, f
 }
 
 // True when at least one item of the inventory carries its own rectangle: the
-// inventory is a special tab being drawn right now.
+// inventory is a special tab or a shop being drawn right now.
 inline bool HasItemRects(const PluginSDK::Inventory& inv) {
     for (const auto& item : inv.Items)
         if (item.ScreenValid) return true;

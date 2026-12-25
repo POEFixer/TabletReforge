@@ -1,48 +1,23 @@
 #pragma once
 
-// Match engine: given the filter rules and a parsed tablet, decide whether to
-// highlight it, in which colour, and which of the selected bonuses it carries.
+// Whether a tablet meets one rule, and which of the rule's bonuses it carries.
+// Tablet Helper and Tablet Reforge keep identical copies of this file: change both.
 //
-// A tablet is tested against two scopes: its own type's rule and the "All types"
-// rule. A scope accepts the tablet when it is enabled, the tablet has enough uses
-// left, and either the scope selects no bonuses (highlight by type) or enough of
-// its selected bonuses are present. The own type's colour wins when both accept.
-// Unknown-type tablets are never highlighted.
-//
-// When reading modifiers is switched off, the uses-left and bonus filters are
-// ignored and every enabled type is highlighted by type. When reading is on but
-// this tablet's modifiers have not been read yet, a scope with filters waits
-// (no highlight) instead of flashing a match that the read may withdraw.
+// A rule accepts the tablet when the tablet has enough uses left and either the
+// rule selects no bonuses or enough of its selected bonuses are present, each
+// inside its roll limit. A tablet whose modifiers have not been read yet meets
+// only a rule without filters: the read may withdraw a match.
 
-#include "Settings.h"
 #include "TabletBonusCatalog.h"
+#include "TabletRules.h"
 #include "TabletScanner.h"
 #include "TabletTypes.h"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace TabletHelper {
-
-// The part of the settings the scan worker needs, copied on every change.
-struct FilterConfig {
-    bool readMods = true;
-    std::vector<TabletHelperConfig::TypeConfig> types;  // the active profile
-
-    const TabletHelperConfig::TypeConfig* Find(std::string_view key) const {
-        for (const auto& t : types)
-            if (t.key == key) return &t;
-        return nullptr;
-    }
-};
-
-struct Evaluation {
-    bool matched = false;
-    float color[4] = {1.f, 1.f, 1.f, 1.f};    // the winning scope's colour
-    const char* typeKey = TypeKeys::Unknown;  // static string
-    int usesLeft = -1;                        // -1 = not read
-    std::vector<const Bonus*> bonuses;        // matched selected bonuses, required ones first
-};
 
 inline bool HasFilters(const TabletHelperConfig::TypeConfig& c) {
     return c.minUsesLeft > 0 || !c.selectedBonusIds.empty();
@@ -54,8 +29,8 @@ inline bool IsRequired(const TabletHelperConfig::TypeConfig& c, const std::strin
     return false;
 }
 
-// A bonus with a value threshold only counts as present when the tablet's
-// rolled value for it is inside the threshold. No threshold: always fine.
+// The rolled value lies inside the bonus's limit. True without a limit; false when the
+// tablet has no value for the bonus.
 inline bool BonusValueOk(const TabletHelperConfig::TypeConfig& c, const Bonus& b, const ParsedTablet& t) {
     const auto fit = c.valueFilters.find(b.Id);
     if (fit == c.valueFilters.end()) return true;
@@ -87,8 +62,9 @@ inline bool ConfigAccepts(const TabletHelperConfig::TypeConfig& c, const ParsedT
         const Bonus* b = FindBonus(bonusScope, id);
         if (b && BonusMatches(*b, t.matchKeys) && BonusValueOk(c, *b, t)) (req ? reqMatched : optMatched).push_back(b);
     }
-    // Each threshold is clamped to its pool so a stale value cannot make a rule
-    // impossible.
+    // Each threshold is clamped to its pool, so a stale threshold cannot make a rule
+    // impossible. An id the list does not have still counts in its pool and is never
+    // matched: a caller that loads rules deals with those first.
     auto enough = [](int have, int total, int want) {
         if (total <= 0) return true;
         int need = want > total ? total : want;
@@ -103,33 +79,6 @@ inline bool ConfigAccepts(const TabletHelperConfig::TypeConfig& c, const ParsedT
         *matchedOut = std::move(reqMatched);
     }
     return true;
-}
-
-inline const char* StaticTypeKey(std::string_view key) {
-    for (const char* k : kRealTypeKeys)
-        if (key == k) return k;
-    return TypeKeys::Unknown;
-}
-
-inline Evaluation EvaluateTablet(const FilterConfig& f, const ParsedTablet& t) {
-    Evaluation e;
-    e.typeKey = StaticTypeKey(t.typeKey);
-    if (!IsRealType(t.typeKey)) return e;
-    e.usesLeft = t.modsRead ? t.usesLeft : -1;
-
-    const auto* own = f.Find(t.typeKey);
-    const auto* glob = f.Find(TypeKeys::Global);
-    std::vector<const Bonus*> ownMatched, globMatched;
-    const bool ownOk = own && own->enabled && ConfigAccepts(*own, t, f.readMods, t.typeKey, &ownMatched);
-    const bool globOk = !ownOk && glob && glob->enabled &&
-                        ConfigAccepts(*glob, t, f.readMods, TypeKeys::Global, &globMatched);
-    if (!ownOk && !globOk) return e;
-
-    e.matched = true;
-    const float* src = ownOk ? own->color : glob->color;
-    for (int i = 0; i < 4; ++i) e.color[i] = src[i];
-    e.bonuses = ownOk ? std::move(ownMatched) : std::move(globMatched);
-    return e;
 }
 
 }  // namespace TabletHelper

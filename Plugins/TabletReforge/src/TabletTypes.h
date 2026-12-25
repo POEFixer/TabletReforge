@@ -1,7 +1,8 @@
 #pragma once
 
 // Tablet type keys, detection and classification. Pure standard C++ (no host or
-// ImGui dependency), shared by the scan worker, the matcher and the tests.
+// ImGui dependency). Tablet Helper and Tablet Reforge keep identical copies of this
+// file: change both.
 
 #include <array>
 #include <cctype>
@@ -71,12 +72,11 @@ inline std::string StripTrailingDigits(const std::string& v) {
 }
 
 // A Precursor Tablet has a metadata path under Metadata/Items/TowerAugment/
-// (BreachAugment, GenericAugment, MapBossAugment, ...). The English base-type
-// fallback only matters when a host leaves the path empty.
+// (BreachAugment, GenericAugment, MapBossAugment, ...), in every client language.
+// When a host leaves the path empty, the English base type tells it ("Breach
+// Tablet"; no other item base has the word).
 inline bool LooksLikeTablet(std::string_view path, std::string_view baseType) {
-    if (ContainsCI(path, "toweraugment")) return true;
-    if (ContainsCI(baseType, "precursor tablet")) return true;
-    return false;
+    return path.empty() ? ContainsCI(baseType, "tablet") : ContainsCI(path, "toweraugment");
 }
 
 // Type from the metadata path (plus the base type as a safety net). Order
@@ -122,7 +122,7 @@ inline bool IsRealType(std::string_view key) {
 // literal against lang/en.json.
 constexpr const char* Key(const char* key) { return key; }
 
-// Key of the type's name in the settings tab ("Breach Tablet").
+// Key of a tablet type's name ("Breach Tablet").
 inline const char* TypeNameKey(std::string_view key) {
     if (key == TypeKeys::Irradiated) return Key("type_name_irradiated");
     if (key == TypeKeys::Breach)     return Key("type_name_breach");
@@ -132,7 +132,6 @@ inline const char* TypeNameKey(std::string_view key) {
     if (key == TypeKeys::Ritual)     return Key("type_name_ritual");
     if (key == TypeKeys::Overseer)   return Key("type_name_overseer");
     if (key == TypeKeys::Temple)     return Key("type_name_temple");
-    if (key == TypeKeys::Global)     return Key("type_name_global");
     return Key("type_name_unknown");
 }
 
@@ -146,22 +145,7 @@ inline const char* TypeShortKey(std::string_view key) {
     if (key == TypeKeys::Ritual)     return Key("type_short_ritual");
     if (key == TypeKeys::Overseer)   return Key("type_short_overseer");
     if (key == TypeKeys::Temple)     return Key("type_short_temple");
-    if (key == TypeKeys::Global)     return Key("type_name_global");
-    return Key("type_short_unknown");
-}
-
-// Key of the three-letter label used when the short name does not fit the cell;
-// nullptr for a type without one (drawn as "?").
-inline const char* TypeAbbreviationKey(std::string_view key) {
-    if (key == TypeKeys::Irradiated) return Key("type_abbr_irradiated");
-    if (key == TypeKeys::Breach)     return Key("type_abbr_breach");
-    if (key == TypeKeys::Delirium)   return Key("type_abbr_delirium");
-    if (key == TypeKeys::Expedition) return Key("type_abbr_expedition");
-    if (key == TypeKeys::Abyss)      return Key("type_abbr_abyss");
-    if (key == TypeKeys::Ritual)     return Key("type_abbr_ritual");
-    if (key == TypeKeys::Overseer)   return Key("type_abbr_overseer");
-    if (key == TypeKeys::Temple)     return Key("type_abbr_temple");
-    return nullptr;
+    return Key("type_name_unknown");
 }
 
 }  // namespace TabletHelper

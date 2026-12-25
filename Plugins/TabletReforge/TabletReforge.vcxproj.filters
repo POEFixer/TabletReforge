@@ -31,7 +31,7 @@
     <ClInclude Include="src\ReforgeInputs.h"><Filter>Source</Filter></ClInclude>
     <ClInclude Include="src\ReforgePlan.h"><Filter>Source</Filter></ClInclude>
     <ClInclude Include="src\ReforgeUiDiscovery.h"><Filter>Source</Filter></ClInclude>
-    <ClInclude Include="src\Settings.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\SettingsFile.h"><Filter>Source</Filter></ClInclude>
     <ClInclude Include="src\StatusText.h"><Filter>Source</Filter></ClInclude>
     <ClInclude Include="src\TabletBonusCatalog.h"><Filter>Source</Filter></ClInclude>
     <ClInclude Include="src\TabletEligibility.h"><Filter>Source</Filter></ClInclude>
@@ -39,6 +39,7 @@
     <ClInclude Include="src\TabletMatch.h"><Filter>Source</Filter></ClInclude>
     <ClInclude Include="src\TabletReforgeController.h"><Filter>Source</Filter></ClInclude>
     <ClInclude Include="src\TabletModIds.generated.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\TabletRules.h"><Filter>Source</Filter></ClInclude>
     <ClInclude Include="src\TabletScanner.h"><Filter>Source</Filter></ClInclude>
     <ClInclude Include="src\TabletStashDiscovery.h"><Filter>Source</Filter></ClInclude>
     <ClInclude Include="src\TabletTypes.h"><Filter>Source</Filter></ClInclude>

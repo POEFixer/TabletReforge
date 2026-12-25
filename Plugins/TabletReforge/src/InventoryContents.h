@@ -67,11 +67,10 @@ inline bool SameBagContents(const std::map<uintptr_t, ReforgeItem>& a,
 }
 
 // The tablets one cycle never uses as a reforge input, recognized by Fingerprint wherever they lie:
-// the ones found Sanctified by any source (path, base type or mod marker, the hovered tooltip, the
-// copied item text), whose marker the bag's own reading may not show, and the results the cycle
-// produced (a result the game returned identified would otherwise be reforged again in the same
-// cycle). A tablet whose mods were not read cannot be remembered; the cycle never chooses such a
-// tablet anyway (ReforgeCandidate needs its mods).
+// the ones found Sanctified by any source (the bag's own reading may not show the marker the tooltip
+// or the copied item text showed) and the results the cycle produced (a result the game returned
+// identified would otherwise be reforged again). A tablet whose mods were not read cannot be
+// remembered; the cycle never chooses such a tablet anyway (ReforgeCandidate needs its mods).
 class CycleExclusions {
 public:
     bool AddSanctified(const ReforgeItem& item) { return Add(sanctified_, item); }

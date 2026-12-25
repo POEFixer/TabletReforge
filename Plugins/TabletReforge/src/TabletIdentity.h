@@ -62,23 +62,22 @@ inline std::string ModsSignature(const PluginSDK::ItemMods& mods) {
 
 // What was read from an item's mods, kept per item while the item stays the same: the same address in
 // the same inventory (`where`: the bag, one stash page) with the same metadata path, base type and
-// stack size. An item the host rebuilt (a new address), that changed (another stack size or base) or
-// that is now listed by another inventory is read again; a read the host refused keeps nothing, so the
-// next reading tries again. The bag and the stash pages are read every scan; their mods are read once
-// per item instead of once per item and scan (the render thread pays for each read).
+// stack size. The bag and the stash pages are listed every scan, and the render thread pays for each
+// mods read, so they are read once per item. A read the host refused keeps nothing: the next reading
+// tries again.
 //
 // The address is the game's item entity, and the game reuses a freed entity's memory: a tablet moved
 // or consumed frees its block, and the next tablet of the same base may get it (a reforge result at a
-// consumed input's address). So after every reading of an inventory, Sweep forgets the entries of that
-// inventory whose address the reading no longer lists: an address that left and came back is read again,
-// never answered with the item that held it before.
+// consumed input's address). So after every reading of an inventory call Sweep: it forgets the entries
+// of that inventory whose address the reading no longer lists, and an address that left and came back
+// is read again.
 template <class Value>
 class ItemReadCache {
 public:
     static constexpr size_t kMaxEntries = 512;
 
     // The kept value for the item, else read(address) (a std::optional<Value>, nullopt = refused).
-    // The pointer stays valid until the next Get / Refresh / Sweep / Forget / Clear.
+    // The pointer stays valid until the next Get / Refresh / Sweep / Clear.
     template <class Read>
     const Value* Get(int where, uintptr_t address, const std::string& path, const std::string& base, int stack,
                      Read&& read) {
@@ -111,8 +110,8 @@ public:
         return &entry.value;
     }
 
-    // After a reading of inventory `where`: its entries whose address the reading does not list
-    // (listed(address) false) are forgotten. Entries of other inventories stay.
+    // Forgets the entries of inventory `where` whose address its latest reading does not list
+    // (listed(address) false). Entries of other inventories stay.
     template <class Listed>
     size_t Sweep(int where, Listed&& listed) {
         size_t forgotten = 0;
@@ -123,7 +122,6 @@ public:
         return forgotten;
     }
 
-    void Forget(uintptr_t address) { entries_.erase(address); }
     void Clear() { entries_.clear(); }
     size_t Size() const { return entries_.size(); }
     size_t Reads() const { return reads_; }

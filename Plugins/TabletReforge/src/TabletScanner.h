@@ -8,7 +8,6 @@
 #include "../../../POEFixer/plugin_sdk/PluginSDK.h"
 
 #include <cmath>
-#include <cstdio>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -48,27 +47,34 @@ inline void AddMatchValue(std::unordered_map<std::string, int>& vals, const std:
     vals[std::move(n)] = iv;
 }
 
-// Type from the metadata path alone (no mods read).
+// The implicit mod that gives a tablet its uses: its stat is
+// tower_add_<mechanic>_to_X_maps, and its Mods.dat Id is TowerAdd<Mechanic>... on
+// every tablet but the Conquerors uniques. Either one tells it.
+inline bool GivesUses(const PluginSDK::Mod& m) {
+    if (ContainsCI(m.Id, "toweradd")) return true;
+    const std::string stat = NormalizeIdentifier(m.Name);
+    return stat.starts_with("toweradd") && stat.ends_with("toxmaps");
+}
+
+// Type from the metadata path and the base type alone (no mods read).
 inline ParsedTablet ParseTypeOnly(const std::string& path, const std::string& baseType) {
     ParsedTablet p;
     p.typeKey = ClassifyFromText(path, baseType);
     return p;
 }
 
-// Full parse from a successful mod read. `mods.Valid` must be true.
+// Parse of a successful mod read: `mods.Valid` must be true.
 inline ParsedTablet ParseWithMods(const std::string& path, const std::string& baseType,
                                   const PluginSDK::ItemMods& mods) {
     ParsedTablet p = ParseTypeOnly(path, baseType);
     p.modsRead = true;
 
-    // Uses left = sum of the first value of the "adds N uses" IMPLICIT mods
-    // (Mods.dat Id TowerAdd...). Only the implicit bucket counts: the explicit
-    // "TowerAdditional..." map bonuses also contain "toweradd".
+    // Uses left = sum of the first value of the "adds N uses" implicit mods. Only the
+    // implicit bucket counts: a unique tablet repeats the stat among its explicit mods.
     for (const auto& m : mods.ImplicitMods) {
-        if (ContainsCI(m.Name, "toweradd") || ContainsCI(m.Id, "toweradd")) {
-            const int v = RoundValue(m.Value0);
-            if (v > 0 && v < 1000) p.usesLeft += v;
-        }
+        if (!GivesUses(m)) continue;
+        const int v = RoundValue(m.Value0);
+        if (v > 0 && v < 1000) p.usesLeft += v;
     }
 
     std::string implicitText;  // for the classification fallback
@@ -95,28 +101,6 @@ inline ParsedTablet ParseWithMods(const std::string& path, const std::string& ba
 
     if (p.typeKey == std::string_view(TypeKeys::Unknown)) p.typeKey = ClassifyFromModText(implicitText);
     return p;
-}
-
-// Appends one tablet's raw modifiers to a diagnostics dump (ids, stat keys,
-// values and the host's English stat text), for checking the catalog and the
-// range table against the game after a patch.
-inline void AppendModDump(std::string& s, int index, const PluginSDK::InventoryItem& item,
-                          const PluginSDK::ItemMods& mods, const PluginSDK::InventoryService& inv) {
-    char line[700];
-    std::snprintf(line, sizeof(line), "\n#%d base='%s' path='%s' valid=%d\n", index, item.BaseTypeName.c_str(),
-                  item.Path.c_str(), mods.Valid ? 1 : 0);
-    s += line;
-    auto group = [&](const char* tag, const std::vector<PluginSDK::Mod>& g) {
-        for (const auto& m : g) {
-            const std::string text = inv.FormatStat(m.StatKey, m.Value0, m.Value1);
-            std::snprintf(line, sizeof(line), "  [%s] id='%s' stat='%s' v0=%.2f v1=%.2f :: %s\n", tag, m.Id.c_str(),
-                          m.StatKey.c_str(), static_cast<double>(m.Value0), static_cast<double>(m.Value1), text.c_str());
-            s += line;
-        }
-    };
-    group("impl", mods.ImplicitMods);
-    group("expl", mods.ExplicitMods);
-    group("ench", mods.EnchantMods);
 }
 
 }  // namespace TabletHelper

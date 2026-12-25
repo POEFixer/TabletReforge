@@ -108,7 +108,7 @@
     <ClInclude Include="src\ReforgeInputs.h" />
     <ClInclude Include="src\ReforgePlan.h" />
     <ClInclude Include="src\ReforgeUiDiscovery.h" />
-    <ClInclude Include="src\Settings.h" />
+    <ClInclude Include="src\SettingsFile.h" />
     <ClInclude Include="src\StatusText.h" />
     <ClInclude Include="src\TabletBonusCatalog.h" />
     <ClInclude Include="src\TabletEligibility.h" />
@@ -116,6 +116,7 @@
     <ClInclude Include="src\TabletMatch.h" />
     <ClInclude Include="src\TabletReforgeController.h" />
     <ClInclude Include="src\TabletModIds.generated.h" />
+    <ClInclude Include="src\TabletRules.h" />
     <ClInclude Include="src\TabletScanner.h" />
     <ClInclude Include="src\TabletStashDiscovery.h" />
     <ClInclude Include="src\TabletTypes.h" />

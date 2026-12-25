@@ -6,14 +6,12 @@
 // The tooltip names the tablet's base type (its title) and carries the Sanctified marker line. Many
 // other texts name the same base: the Tablet stash's category labels (in ja, ko, th and zh a label IS
 // the base name, in en and de it contains it), the user's stash tab names, chat lines linking such a
-// tablet, a tooltip still shown for another item. So the tooltip path says "not Sanctified" only on
-// positive proof that it read the hovered tablet's own tooltip; anything less is "undecided" and the
-// copied item text (Ctrl+C) decides instead (when that cannot decide either, the cycle stops and the
-// tablet stays in the stash). A text naming the base counts as the tooltip title (a candidate) only
-// when it is:
+// tablet, a tooltip still shown for another item. So "not Sanctified" needs positive proof that the look
+// read the hovered tablet's own tooltip; anything less is "undecided" and the copied item text (Ctrl+C)
+// decides instead (when that cannot decide either, the cycle stops and the tablet stays in the stash).
+// A text naming the base counts as the tooltip title (a candidate) only when it is:
 //   - new since the hover: absent from the look taken right before the cursor was moved onto the
-//     tablet (TakeBaseline), so nothing that was already on screen (a label, a chat line, a tab
-//     name, a tooltip of an item hovered before) can stand for it;
+//     tablet (TakeBaseline);
 //   - outside the Tablet stash window (the game-UI panel that holds the stash grid, tab names and
 //     labels included) and not lying wholly inside the stash's page area or grid rectangle;
 //   - outside the chat (the panel whose control name is `chat_box`);
@@ -22,33 +20,28 @@
 //   - near the cursor (the tooltip follows the hovered cell).
 // A full look decides "not Sanctified" only with the stash grid found (its window could be set
 // aside), exactly one candidate in the whole UI and that one near the cursor, and no marker anywhere.
-// It decides "Sanctified" only on a marker inside the near candidate's own element (the tooltip that
-// names the base), outside the stash window and the chat. A marker anywhere else proves nothing about
-// the hovered tablet: the marker words are substrings of common game text (en "Sanctified Fossil", de
-// "Geheiligter Fokus", ko "축성된 화석", Thai rune names), shown in chat lines, the user's stash tab
-// names and ground labels; such a look is undecided and the tablet's own copied text decides (it
-// carries the marker when the tablet is Sanctified, also when the game draws the tooltip's marker line
-// in an element apart from its title).
+// It decides "Sanctified" only on a marker inside the near candidate's own element, outside the stash
+// window and the chat. A marker anywhere else proves nothing about the hovered tablet: the marker words
+// are substrings of common game text (en "Sanctified Fossil", de "Geheiligter Fokus", ko "축성된 화석",
+// Thai rune names), shown in chat lines, stash tab names and ground labels. Such a look is undecided;
+// the copied text carries the marker also when the game draws the tooltip's marker line in an element
+// apart from its title.
 //
 // A look proves nothing it did not read: a walk cut short (the node budget ran out, a visible node lay
 // deeper than the depth limit, or a node's text the host would not read: NoteNodeText) may have reached
-// the title but not the Sanctified line, so a look
-// with such a walk never says "not Sanctified" and never teaches an element, and a look before the
-// hover with such a walk counts as no look before it. "Not Sanctified" also needs two agreeing looks
-// at least kConfirmLookMs apart (Judge, then Confirm): the same single candidate node with the same
-// text, the same title element (its nodes and their texts) and still no marker. A tooltip read while
-// the game was still building it (its title shown before its marker line) changes between the two.
+// the title but not the Sanctified line. A look with such a walk never says "not Sanctified" and never
+// teaches an element, and such a look before the hover counts as none. "Not Sanctified" also needs two
+// agreeing looks at least kConfirmLookMs apart (Judge, then Confirm): a tooltip the game is still
+// building shows its title before its marker line and changes between the two.
 //
 // To spare the render thread the tooltip's top-level element is remembered, but only from such a
 // proven look whose element holds no stash control, no stash label and no chat, and every marker the
 // look saw. A later hover then looks before it and first after it at that element alone; it is
 // trusted only when the element still holds none of those and exactly one text naming the base, a
-// candidate near the cursor. The two looks compare the whole remembered element (its nodes and their
-// texts), as two full looks compare the title's top-level element. The element was learned from a
-// look that may have seen no marker at all, so it cannot prove where the game draws the Sanctified
-// line: the second look of a bounded "not Sanctified" also reads the whole UI for the marker (a
-// marker anywhere, or that walk cut short: undecided, the copied text decides). Anything else forgets
-// the element and leaves that tablet undecided; the next hover looks at the whole UI again.
+// candidate near the cursor. The element was learned from a look that may have seen no marker at all,
+// so it cannot prove where the game draws the Sanctified line: the second look of a bounded "not
+// Sanctified" also reads the whole UI for the marker (SweepMarkers). Anything else forgets the element
+// and leaves that tablet undecided; the next hover looks at the whole UI again.
 #include "GameText.h"
 #include "ReforgeUiDiscovery.h"
 
@@ -65,8 +58,8 @@
 namespace TabletReforge {
 
 // One UI root's walk: its visible nodes (parents by index within the walk, a parent before its
-// children) and, per node, its texts normalized (GameText::Normalize of the display text and the
-// string id, the control name as an identifier), joined by spaces. complete: the walk read the whole
+// children) and, per node, its texts normalized (GameText::Normalize of the display text, the control
+// name as an identifier), joined by a space. complete: the walk read the whole
 // visible tree (no budget or depth cut).
 struct TooltipWalk {
     std::vector<BenchNode> nodes;
@@ -77,11 +70,9 @@ struct TooltipWalk {
 
 // The host reads an element's text (its std::wstring) only within its own plausibility bounds (length
 // and capacity 1 to 1000 characters) and answers "" for any other: a text longer than 1000 characters,
-// or one whose buffer once held more, reads exactly like a node without text. A node read "" is a node
-// without text only when the string's own header says so (length 0); any other header, or a header the
-// plugin could not read, means the walk did not read that node's text. The Sanctified line could be that
-// text, so the look did not read the whole UI: the walk counts as cut short (complete false), and a cut
-// look never says "not Sanctified" (the copied item text decides).
+// or one whose buffer once held more, reads exactly like a node without text. Only a header that was read
+// and says length 0 proves a node without text; anything else could be the Sanctified line, so the walk
+// counts as cut short (complete false).
 inline bool UiTextUnread(bool textEmpty, bool headerRead, int64_t length) {
     return textEmpty && (!headerRead || length != 0);
 }
@@ -322,9 +313,7 @@ inline bool FullLookProvesTooltip(const TooltipScan& full) {
     return full.complete && full.gridFound && full.candidates == 1 && full.nearCandidates == 1;
 }
 // The full look's verdict: Sanctified on a marker in the near candidate's own element (the safe side,
-// also from a walk cut short); undecided on a marker elsewhere (a chat line, a tab name, a ground label
-// can carry the word: the copied text decides); not Sanctified only on proof with no marker at all;
-// otherwise undecided.
+// also from a walk cut short); not Sanctified only on proof with no marker anywhere; else undecided.
 inline std::optional<bool> FullLookVerdict(const TooltipScan& full) {
     if (full.nearCandidates > 0 && full.markerInTitle) return true;
     if (full.markerFound) return std::nullopt;
@@ -360,10 +349,9 @@ inline bool LooksAgree(const TooltipScan& first, const TooltipScan& second) {
         second.titleSubtreeHash == first.titleSubtreeHash && second.titleSubtreeNodes == first.titleSubtreeNodes;
 }
 
-// The whole UI read for the Sanctified marker alone: the second look of a "not Sanctified" verdict
-// that looked at the remembered element (the element cannot prove where the game draws the marker).
-// complete: every walk read its whole tree; a marker anywhere withholds "not Sanctified" (the copied
-// text then decides, the safe side), but never says "Sanctified" by itself.
+// The whole UI read for the Sanctified marker alone, after a bounded "not Sanctified" (the remembered
+// element cannot prove where the game draws the marker). A marker anywhere withholds "not Sanctified"
+// but never says "Sanctified" by itself.
 struct MarkerSweep {
     bool taken = false;
     bool complete = true;
@@ -397,9 +385,9 @@ public:
         MarkerSweep sweep;                // a bounded confirmation's walk of the whole UI for the marker
     };
 
-    // Right BEFORE the cursor is moved onto the tablet: the texts naming its base already on screen.
-    // Looks at the remembered element alone when there is one, else at both roots. One baseline
-    // serves one hover: Judge consumes it.
+    // Right BEFORE the cursor is moved onto the tablet: the texts naming its base already on screen, in
+    // the remembered element alone when there is one, else under both roots. Judge consumes it: one
+    // baseline serves one hover.
     template <class WalkRoots>
     void TakeBaseline(const std::string& expectedBase, uintptr_t uiRoot, uintptr_t gameUiRoot, WalkRoots&& walk) {
         baseline_ = {};
@@ -432,9 +420,7 @@ public:
         if (!baseline.complete) { element_ = 0; return verdict; }
         verdict.baseline = true;
         if (baseline.element != element_) { element_ = 0; return verdict; }
-        // The element alone when one is remembered (the look before the hover covered only it); the
-        // element no longer standing for the tooltip alone leaves this tablet undecided and forgets it,
-        // so the next hover looks at the whole UI.
+        // The remembered element alone when there is one: the look before the hover covered only it.
         verdict.look = element_ ? Look::Element : Look::Roots;
         verdict.scan = LookAt(verdict.look, expectedBase, cursorX, cursorY, nearPx, uiRoot, gameUiRoot, scene,
                               baseline.titles, walk);
@@ -459,11 +445,8 @@ public:
     // The second look of a "not Sanctified" verdict (Judge's confirmDue), at least kConfirmLookMs after
     // the first, of the same kind (the remembered element, or both roots) against the same look before
     // the hover: not Sanctified only when it agrees with the first (LooksAgree) and still finds no
-    // marker; Sanctified when it now finds one in the title's element; otherwise undecided (the element
-    // forgotten). After a bounded look that agrees, the whole UI is read for the marker too
-    // (SweepMarkers): a marker anywhere (the tooltip's marker line drawn apart from the learned element,
-    // or a stray word in a chat line or a tab name) or a walk cut short leaves the tablet undecided and
-    // forgets the element: its copied text decides.
+    // marker; Sanctified when it now finds one in the title's element; otherwise undecided, the element
+    // forgotten. A bounded look that agrees also needs a complete SweepMarkers without a marker.
     template <class WalkRoots>
     Verdict Confirm(const std::string& expectedBase, float cursorX, float cursorY, float nearPx,
                     uintptr_t uiRoot, uintptr_t gameUiRoot, const TooltipScene& scene, WalkRoots&& walk) {
@@ -497,7 +480,6 @@ public:
         return verdict;
     }
     uintptr_t Element() const { return element_; }
-    bool HasBaseline() const { return baseline_.taken; }
     bool ConfirmPending() const { return pending_.taken; }
     void DropBaseline() { baseline_ = {}; pending_ = {}; }
     void Forget() { element_ = 0; baseline_ = {}; pending_ = {}; }

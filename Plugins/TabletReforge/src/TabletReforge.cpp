@@ -1,15 +1,13 @@
 // Tablet Reforge - POEFixer plugin (SDK v6).
 // Originally created by v1sualxD (github.com/v1sualxD/TabletReforge), derived from Tablet Helper by
 // Omer Faruk ARPA (GPL-3.0); maintained by POEFixer.
-//
-// The settings tab follows the PluginUi kit (one card per topic, measured label columns, widths from
-// the available region, a tip on every control). Every text is a key of lang/en.json looked up in the
-// program language (PluginI18n); the controller's status line is a key with arguments
-// (StatusText.h), translated each time it is drawn. Log lines and the debug files stay English.
+// Every text is a key of lang/en.json looked up in the program language (PluginI18n), the controller's status
+// line too (StatusText.h). Log lines and the debug files stay English.
 #include "TabletReforgeController.h"   // PluginSDK.h
 #include "lang_en.generated.h"          // the embedded English: once per DLL, after PluginSDK.h
 #include "TabletStashDiscovery.h"
 #include "ReforgeDefaults.h"
+#include "SettingsFile.h"
 #include "../../../POEFixer/imgui/IconsFontAwesome6.h"
 #include "../../../POEFixer/imgui/imgui.h"
 #include "../../../POEFixer/plugin_sdk/PluginInfoWindow.h"
@@ -19,17 +17,17 @@
 #include <array>
 #include <chrono>
 #include <cstring>
-#include <fstream>
+#include <filesystem>
 #include <iterator>
-#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Plugin info: the host checks it before CreatePlugin; the publish tool reads it (literals only).
 POEFIXER_PLUGIN_INFO(
     "TabletReforge",
     "Tablet Reforge",
-    "1.1.6",
+    "1.1.7",
     "v1sualxD, Omer Faruk ARPA, POEFixer",
     "Runs the tablet reforge cycle: takes tablets from your stash, reforges trios at the Forgemaster's Bench and puts the results back.")
 
@@ -91,6 +89,13 @@ void WarningLine(const char* text) {
     ImGui::PopStyleColor();
 }
 
+void StatusLine(const std::string& text, bool warning) {
+    if (warning) { WarningLine(text.c_str()); return; }
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextUnformatted(text.c_str());
+    ImGui::PopTextWrapPos();
+}
+
 // The text, or its longest prefix plus "..." that fits maxWidth (UTF-8 safe).
 std::string FitWithEllipsis(const std::string& text, float maxWidth) {
     if (ImGui::CalcTextSize(text.c_str()).x <= maxWidth) return text;
@@ -122,7 +127,7 @@ std::string SliderFormat(const std::string& text) {
     return format;
 }
 
-// A search for a mod: its shown name, its English name or its id contains the folded needle.
+// `needle` is already case-folded.
 bool ModMatches(const std::string& needle, const char* shown, const TabletHelper::Bonus& bonus) {
     using TabletReforge::GameText::FoldCase;
     if (needle.empty()) return true;
@@ -137,7 +142,7 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
     using Clock = std::chrono::steady_clock;
     TabletReforge::TabletReforgeController controller_;
     bool running_ = false;
-    bool loaded_ = false;       // config/settings.json read (OnEnable, or the settings tab first)
+    bool loaded_ = false;       // config/settings.json was looked for (OnEnable, or the settings tab first)
     int executionSpeed_ = 15;
     int minimumUses_ = 1;
     std::vector<TypeConfig> types_ = TabletReforgeDefaults::NewInstallTypes();
@@ -149,41 +154,83 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
     // A settings change waiting for its debounced write (TabletReforgeGuards::SettingsSaveDue).
     bool settingsDirty_ = false;
     Clock::time_point settingsChangedAt_{};
+    // config/settings.json: what may be written over it and when, and whether a cycle may start.
+    TabletReforgeSettings::SettingsFile settingsFile_;
     // The SDK call a refused Start found missing, logged once per refusal reason.
     const char* loggedMissingCapability_ = nullptr;
+    // While a cycle runs: the frame event, which goes on when the host pauses DrawUI.
+    PluginSDK::EventsService::Token frameToken_;
+    TabletReforgeGuards::DrawingWatch drawing_;
 
     uint8_t RarityMask() const { return 6; }
 
-    // A new install (no settings file) selects no category: Start then asks for one.
-    void LoadSettings() {
-        loaded_ = true;
-        executionSpeed_ = 15;
-        minimumUses_ = 1;
-        types_ = TabletReforgeDefaults::NewInstallTypes();
-        tabletTabName_.fill('\0');
-        try {
-            std::ifstream file(DirectoryPath() / "config" / "settings.json");
-            if (file) {
-                const auto settings = nlohmann::json::parse(file, nullptr, false);
-                if (settings.is_object()) {
-                    if (settings.contains("execution_speed") && settings["execution_speed"].is_number_integer())
-                        executionSpeed_ = std::clamp(settings["execution_speed"].get<int>(), 0, 50);
+    std::filesystem::path SettingsPath() const { return DirectoryPath() / "config" / "settings.json"; }
 
-                    if (settings.contains("minimum_uses") && settings["minimum_uses"].is_number_integer())
-                        minimumUses_ = std::clamp(settings["minimum_uses"].get<int>(), 1, 10);
-                    if (settings.contains(kTabletTabNameKey) && settings[kTabletTabNameKey].is_string())
-                        CopyUtf8(tabletTabName_, settings[kTabletTabNameKey].get<std::string>());
-                    if (settings.contains("categories") && settings["categories"].is_object()) {
-                        for (auto& type : types_)
-                            type.enabled = ReadBool(settings["categories"], type.key.c_str(), type.enabled);
-                    }
-                    if (settings.contains("type_filters"))
-                        TabletHelperConfig::ApplyTypeOverrides(types_, settings["type_filters"]);
-                }
-            }
-        } catch (...) { ctx()->Log.Warn("TabletReforge: could not read settings; defaults are active."); }
+    // Reads config/settings.json, again while it cannot be opened (PumpSettingsSave). Without its settings
+    // the ones in use stay: the new-install defaults, which select no category.
+    void LoadSettings() {
+        using TabletReforgeSettings::SettingsLoad;
+        const bool readBefore = std::exchange(loaded_, true);
+        const auto result = settingsFile_.Load(SettingsPath(), Clock::now(),
+            [this](const std::string& text) { return ApplySettings(text); });
+        ApplyMinimumUses();
+        if (result == SettingsLoad::Loaded) {
+            settingsDirty_ = false;   // what was changed on the defaults meanwhile gives way to the user's file
+            if (readBefore) ctx()->Log.Info("TabletReforge: config/settings.json could be read now; its settings are in use.");
+        } else if (result == SettingsLoad::Corrupt) {
+            ctx()->Log.Warn("TabletReforge: config/settings.json is damaged (no JSON object). The defaults are in use; "
+                "nothing is saved and no cycle starts until a setting is changed. The next save keeps the damaged file "
+                "as settings.json.corrupt.");
+        } else if (result == SettingsLoad::Unreadable && !readBefore) {
+            ctx()->Log.Warn("TabletReforge: config/settings.json exists but cannot be opened. The defaults are in use, "
+                "nothing is saved and no cycle starts meanwhile; the file is tried again every second.");
+        }
+    }
+
+    // The settings of a settings.json text; false (nothing changed) when it is no JSON object.
+    bool ApplySettings(const std::string& text) {
+        const auto settings = nlohmann::json::parse(text, nullptr, false);
+        if (!settings.is_object()) return false;
+        int speed = 15, uses = 1;
+        auto types = TabletReforgeDefaults::NewInstallTypes();
+        std::array<char, 128> tabName{};
+        if (settings.contains("execution_speed") && settings["execution_speed"].is_number_integer())
+            speed = std::clamp(settings["execution_speed"].get<int>(), 0, 50);
+        if (settings.contains("minimum_uses") && settings["minimum_uses"].is_number_integer())
+            uses = std::clamp(settings["minimum_uses"].get<int>(), 1, 10);
+        if (settings.contains(kTabletTabNameKey) && settings[kTabletTabNameKey].is_string())
+            CopyUtf8(tabName, settings[kTabletTabNameKey].get<std::string>());
+        if (settings.contains("categories") && settings["categories"].is_object()) {
+            for (auto& type : types)
+                type.enabled = ReadBool(settings["categories"], type.key.c_str(), type.enabled);
+        }
+        if (settings.contains("type_filters"))
+            TabletHelperConfig::ApplyTypeOverrides(types, settings["type_filters"]);
+        executionSpeed_ = speed;
+        minimumUses_ = uses;
+        types_ = std::move(types);
+        tabletTabName_ = tabName;
+        return true;
+    }
+
+    // The "Minimum uses" setting is one value for every category.
+    void ApplyMinimumUses() {
         for (auto& type : types_)
             if (type.key != TabletHelper::TypeKeys::Global) type.minUsesLeft = minimumUses_;
+    }
+
+    std::string SettingsText() const {
+        nlohmann::json settings{
+            {"execution_speed", executionSpeed_},
+            {"minimum_uses", minimumUses_},
+            {kTabletTabNameKey, std::string(tabletTabName_.data())}
+        };
+        settings["categories"] = nlohmann::json::object();
+        for (const auto& type : types_)
+            if (type.key != TabletHelper::TypeKeys::Global)
+                settings["categories"][type.key] = type.enabled;
+        settings["type_filters"] = TabletHelperConfig::SerializeTypes(types_);
+        return settings.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
     }
 
     TypeConfig* FindType(const char* key) {
@@ -191,18 +238,32 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
         return type == types_.end() ? nullptr : &*type;
     }
 
-    // A control changed a setting: written once the controls rest (PumpSettingsSave), not on every
-    // frame of a drag or every click of a row of boxes.
+    // Written once the controls rest (PumpSettingsSave), not on every frame of a drag.
     void MarkSettingsChanged() {
         settingsDirty_ = true;
         settingsChangedAt_ = Clock::now();
+        settingsFile_.OnUserChange();
     }
+    // Every frame of the settings tab and of the overlay: the pending write once the controls rest (a failed
+    // one after a pause), and the next look at a file that could not be opened.
     void PumpSettingsSave() {
-        const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - settingsChangedAt_).count();
-        if (TabletReforgeGuards::SettingsSaveDue(settingsDirty_, since)) SaveSettings();
+        const auto now = Clock::now();
+        if (settingsFile_.Guard().ReadAgainDue(now)) LoadSettings();
+        const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(now - settingsChangedAt_).count();
+        if (TabletReforgeGuards::SettingsSaveDue(settingsDirty_, since) && settingsFile_.Guard().WriteDue(now))
+            SaveSettings();
+    }
+    // A settings file that could not be read or written, said on the cycle card. After a damaged file the
+    // line stays for the session: the keep filters are gone until the user picks them again.
+    void DrawSettingsFileWarning() {
+        using TabletReforgeSettings::SettingsLoad;
+        const auto& file = settingsFile_.Guard();
+        if (file.LastLoad() == SettingsLoad::Corrupt) WarningLine(I18n::Tr("settings_file_corrupt"));
+        else if (file.Holding()) WarningLine(I18n::Tr("settings_file_unreadable"));
+        if (settingsDirty_ && file.WriteFailed()) WarningLine(I18n::Tr("settings_file_not_saved"));
     }
 
-    // Categories, withdrawal settings: fixed while a cycle runs (it copied them at Start).
+    // Fixed while a cycle runs: it copied them at Start.
     bool SettingsLocked() const { return controller_.Busy() || controller_.StashCycleActive(); }
 
     void StartCycle() {
@@ -218,9 +279,6 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
         loggedMissingCapability_ = missing;
     }
 
-    // -------------------------------------------------------------------------------------------
-    // Automatic cycle: the Start button, the status line, the whole-bag return warning
-    // -------------------------------------------------------------------------------------------
     void DrawCycleCard() {
         Ui::BeginCard("##cycle");
         Ui::Heading(ICON_FA_ROTATE, I18n::Tr("cycle_title"), I18n::Tr("cycle_help"));
@@ -232,24 +290,20 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
         std::string startLabel = IconLabel(ICON_FA_PLAY, I18n::Tr("cycle_start"), "start");
         if (Ui::ButtonWidth(startLabel.c_str()) > avail) startLabel = std::string(I18n::Tr("cycle_start")) + "###start";
         const float width = (std::min)(avail, (std::max)(Ui::ButtonWidth(startLabel.c_str()) + em * 2.0f, em * 14.0f));
-        ImGui::BeginDisabled(!running_ || busy);
+        // Without the user's settings file the keep filters are missing: no cycle (SettingsFileGuard).
+        ImGui::BeginDisabled(!running_ || busy || settingsFile_.Guard().Holding());
         if (ImGui::Button(startLabel.c_str(), ImVec2(width, ImGui::GetFrameHeight() * 1.5f))) StartCycle();
         ImGui::EndDisabled();
         Ui::Tip(running_ ? I18n::Tr("cycle_start_tip") : I18n::Tr("cycle_not_enabled"));
         if (!running_) Ui::Hint(I18n::Tr("cycle_not_enabled"));
+        DrawSettingsFileWarning();
 
         ImGui::Spacing();
         if (busy) Ui::StatusPill(I18n::Tr("cycle_running"), ImGui::ColorConvertFloat4ToU32(Ui::Colors().Accent));
         // A Stop reason reads in the warning colour; progress and results in the normal one.
         const auto& status = controller_.Status();
         const bool stopped = status.key && std::strncmp(status.key, "stop_", 5) == 0;
-        const std::string statusText = Msg::Render(status, I18n::Tr);
-        if (stopped) WarningLine(statusText.c_str());
-        else {
-            ImGui::PushTextWrapPos(0.0f);
-            ImGui::TextUnformatted(statusText.c_str());
-            ImGui::PopTextWrapPos();
-        }
+        StatusLine(Msg::Render(status, I18n::Tr), stopped);
 
         ImGui::Spacing();
         WarningLine((std::string(ICON_FA_TRIANGLE_EXCLAMATION) + "  " + I18n::Tr("cycle_return_warning")).c_str());
@@ -259,9 +313,7 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
         ImGui::Spacing();
     }
 
-    // -------------------------------------------------------------------------------------------
-    // Categories: the eight tablet categories in the order of the stash's Tablets subtab
-    // -------------------------------------------------------------------------------------------
+    // In the order of the stash's Tablets subtab.
     void DrawCategoriesCard() {
         Ui::BeginCard("##categories");
         Ui::Heading(ICON_FA_LAYER_GROUP, I18n::Tr("categories_title"), I18n::Tr("categories_help"));
@@ -292,9 +344,6 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
         ImGui::Spacing();
     }
 
-    // -------------------------------------------------------------------------------------------
-    // Withdrawal: minimum uses, transfer speed, the tablet stash tab
-    // -------------------------------------------------------------------------------------------
     void DrawWithdrawalCard() {
         Ui::BeginCard("##withdrawal");
         Ui::Heading(ICON_FA_BOX_OPEN, I18n::Tr("withdrawal_title"), I18n::Tr("withdrawal_help"));
@@ -305,10 +354,7 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
         ImGui::BeginDisabled(SettingsLocked());
 
         col.Row(usesLabel);
-        if (ImGui::SliderInt("###minUses", &minimumUses_, 1, 10, "%d", ImGuiSliderFlags_AlwaysClamp)) {
-            for (auto& type : types_)
-                if (type.key != TabletHelper::TypeKeys::Global) type.minUsesLeft = minimumUses_;
-        }
+        if (ImGui::SliderInt("###minUses", &minimumUses_, 1, 10, "%d", ImGuiSliderFlags_AlwaysClamp)) ApplyMinimumUses();
         if (ImGui::IsItemDeactivatedAfterEdit()) MarkSettingsChanged();
         Ui::Tip(I18n::Tr("withdrawal_min_uses_tip"));
 
@@ -317,7 +363,7 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
         if (ImGui::IsItemDeactivatedAfterEdit()) MarkSettingsChanged();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort)) {
             const auto timing = TabletReforgeDefaults::TimingForSpeed(executionSpeed_);
-            const int delay = TabletReforge::TabletReforgeController::EffectiveTransferDelayMs(timing.transferDelayMs);
+            const int delay = TabletReforgeDefaults::EffectiveTransferDelayMs(timing.transferDelayMs);
             const int pulse = std::clamp(timing.inputPulseMs, 12, 40);
             Ui::Tip(I18n::TrF("withdrawal_speed_tip", { { "delay", Num(delay) }, { "pulse", Num(pulse) } }).c_str());
         }
@@ -335,9 +381,7 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
         ImGui::Spacing();
     }
 
-    // -------------------------------------------------------------------------------------------
-    // Keep filters: per category, the mods whose tablets stay in the stash
-    // -------------------------------------------------------------------------------------------
+    // Per category, the mods whose tablets stay in the stash.
     void DrawKeepFiltersCard() {
         Ui::BeginCard("##keep");
         Ui::Heading(ICON_FA_FILTER, I18n::Tr("keep_title"), I18n::Tr("keep_help"));
@@ -346,8 +390,8 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
 
         const ImGuiStyle& style = ImGui::GetStyle();
         const float searchWidth = (std::min)(ImGui::GetContentRegionAvail().x, ImGui::GetFontSize() * 24.0f);
-        // The long hint names what the search finds; in a narrow field (a long translation, a large
-        // font) the short one, never a hint cut inside the field (the tip says it in full).
+        // The long hint names what the search finds; in a narrow field (a long translation, a large font) the
+        // short one, never a hint cut inside the field.
         const char* searchHint = I18n::Tr("keep_search_hint");
         if (ImGui::CalcTextSize(searchHint).x + style.FramePadding.x * 2.0f > searchWidth)
             searchHint = I18n::Tr("keep_search_hint_short");
@@ -370,15 +414,14 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
             const std::string header = I18n::TrF("keep_header", { { "type", typeName }, { "count", count } });
             const bool open = Ui::Disclosure(header.c_str(), category);
             Ui::Tip(I18n::TrF("keep_header_tip", { { "count", count } }).c_str());
-            // Saved keep mods this version's list does not know (saved by another plugin version whose
-            // list named them otherwise, a copied file): they count as present (ReforgeInputs.h), so this
-            // category's tablets may stay in the stash; they cannot be shown or unticked, only removed here.
+            // Saved keep mods this version's list does not know count as present (ReforgeInputs.h), so this
+            // category's tablets may stay in the stash. They cannot be shown or unticked, only removed here.
             const size_t unknown = TabletReforge::UnknownKeepIds(*type, type->key);
             if (unknown > 0) {
                 ImGui::PushID(category);
                 WarningLine(I18n::TrF("keep_unknown", { { "count", Num(static_cast<long long>(unknown)) } }).c_str());
-                // The whole label with its icon, else without the icon, else the short one (the tip says
-                // it in full): never a button cut at the card's edge.
+                // The whole label with its icon, else without the icon, else the short one: never a button
+                // cut at the card's edge.
                 const float room = ImGui::GetContentRegionAvail().x;
                 std::string removeLabel = IconLabel(ICON_FA_TRASH_CAN, I18n::Tr("keep_unknown_remove"), "removeUnknown");
                 if (Ui::ButtonWidth(removeLabel.c_str()) > room)
@@ -483,21 +526,20 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
         ImGui::Spacing();
     }
 
-    // -------------------------------------------------------------------------------------------
-    // Diagnostics: the live debug recording
-    // -------------------------------------------------------------------------------------------
     void DrawDiagnostics() {
         if (Ui::BeginDiagnostics(I18n::Tr("diag_tip"))) {
             Ui::Hint(I18n::Tr("diag_hint"));
             ImGui::Spacing();
-            const std::string sampleMs = Num(TabletReforge::TabletReforgeController::kDebugSampleMs);
+            const std::string sampleMs = Num(TabletReforgeGuards::kDebugSampleMs);
+            const std::string limitMb = Num(TabletReforgeGuards::kDebugFileLimitMb);
             if (!controller_.DebugCaptureActive()) {
                 // Samples are taken while the plugin runs (its overlay tick).
                 ImGui::BeginDisabled(!running_);
                 if (Ui::SubtleButton(IconLabel(ICON_FA_CIRCLE_DOT, I18n::Tr("diag_start"), "debugStart").c_str()))
                     controller_.StartDebugCapture(DirectoryPath());
                 ImGui::EndDisabled();
-                Ui::Tip(running_ ? I18n::TrF("diag_start_tip", { { "ms", sampleMs } }).c_str() : I18n::Tr("diag_not_enabled"));
+                Ui::Tip(running_ ? I18n::TrF("diag_start_tip", { { "ms", sampleMs }, { "mb", limitMb } }).c_str()
+                                : I18n::Tr("diag_not_enabled"));
             } else {
                 if (Ui::SubtleButton(IconLabel(ICON_FA_STOP, I18n::Tr("diag_stop"), "debugStop").c_str()))
                     controller_.StopDebugCapture();
@@ -505,6 +547,8 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
                 ImGui::SameLine();
                 Ui::StatusPill(I18n::Tr("diag_recording"), ImGui::ColorConvertFloat4ToU32(Ui::Colors().Success));
             }
+            if (controller_.DebugStatus().key)
+                StatusLine(Msg::Render(controller_.DebugStatus(), I18n::Tr), controller_.DebugFailed());
             const std::string path = PathToUtf8(DirectoryPath() / "config" / "tablet-reforge-live-debug.txt");
             Ui::Hint(I18n::TrF("diag_file", { { "path", path }, { "ms", sampleMs } }).c_str());
             Ui::EndDiagnostics();
@@ -512,20 +556,32 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
         ImGui::Spacing();
     }
 
+    void SubscribeFrames() {
+        if (frameToken_.Valid()) return;
+        frameToken_ = const_cast<PluginSDK::EventsService&>(ctx()->Events).OnFrame([this] {
+            if (!drawing_.StoppedAtFrameEnd(Clock::now())) return;
+            try { controller_.DrawingStopped(); } catch (...) {}   // out of memory: the input is released by then
+        });
+    }
+    void UnsubscribeFrames() {
+        if (!frameToken_.Valid()) return;
+        const_cast<PluginSDK::EventsService&>(ctx()->Events).Unsubscribe(frameToken_);
+        frameToken_ = {};
+    }
+
 public:
     const char* GetName() const override { return "Tablet Reforge"; }
     bool WantsOverlay() const override { return true; }
 
-    // A change still waiting for its debounced write is written before the plugin goes away (the
-    // host's autosave skips a disabled plugin, and an unload or a quit may follow at once).
+    // The host's autosave skips a disabled plugin, and an unload or a quit may follow at once.
     ~TabletReforgePlugin() override {
         if (settingsDirty_) SaveSettings();
     }
 
     void OnEnable(bool) override {
         if (!HostCompatible()) return;
-        // The file is read once; a change made in the tab while the plugin was disabled (still
-        // waiting for its write) is written, never replaced by the file's older values.
+        // A change made in the tab while the plugin was disabled (still waiting for its write) is written,
+        // never replaced by the file's older values.
         if (!loaded_) LoadSettings();
         else if (settingsDirty_) SaveSettings();
         controller_.Reset(ctx(), false);
@@ -534,37 +590,26 @@ public:
 
     void OnDisable() override {
         running_ = false;
+        UnsubscribeFrames();
         controller_.Reset(ctx(), true);
-        if (settingsDirty_) SaveSettings();   // the host saves before OnDisable too; nothing is lost
+        if (settingsDirty_) SaveSettings();   // the host saves right before OnDisable too
     }
 
+    // The host calls this once a minute, when the plugin is turned off and at exit; PumpSettingsSave calls it
+    // for the debounced write. Only settings that differ from the file are written (SettingsFile::Save).
     void SaveSettings() override {
         // Never write before the file was read: the defaults would replace the user's choices.
         if (!loaded_) return;
-        settingsDirty_ = false;
-        try {
-            const auto directory = DirectoryPath() / "config";
-            std::filesystem::create_directories(directory);
-            const auto temporary = directory / "settings.json.tmp";
-            const auto destination = directory / "settings.json";
-            std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-            nlohmann::json settings{
-                {"execution_speed", executionSpeed_},
-                {"minimum_uses", minimumUses_},
-                {kTabletTabNameKey, std::string(tabletTabName_.data())}
-            };
-            settings["categories"] = nlohmann::json::object();
-            for (const auto& type : types_)
-                if (type.key != TabletHelper::TypeKeys::Global)
-                    settings["categories"][type.key] = type.enabled;
-            settings["type_filters"] = TabletHelperConfig::SerializeTypes(types_);
-            file << settings.dump(2);
-            file.flush();
-            if (!file.good()) throw std::runtime_error("Settings write failed");
-            file.close();
-            if (!::MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-                throw std::runtime_error("Settings replacement failed");
-        } catch (...) { ctx()->Log.Warn("TabletReforge: could not save settings."); }
+        using Saved = TabletReforgeSettings::SettingsFile::Saved;
+        const bool failedBefore = settingsFile_.Guard().WriteFailed();
+        Saved saved = Saved::Failed;
+        try { saved = settingsFile_.Save(SettingsPath(), SettingsText(), Clock::now()); } catch (...) {}
+        if (saved == Saved::Held) return;   // a change made meanwhile stays pending
+        settingsDirty_ = saved == Saved::Failed;
+        if (saved == Saved::Failed && !failedBefore)
+            ctx()->Log.Warn("TabletReforge: could not save config/settings.json; it is tried again.");
+        else if (saved == Saved::Written && failedBefore)
+            ctx()->Log.Info("TabletReforge: config/settings.json is saved again.");
     }
 
     void DrawSettings() override {
@@ -604,10 +649,15 @@ public:
         if (!running_ || !ctx()->ImGuiContext) return;
         ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
         controller_.Tick(ctx(), DirectoryPath());
+        if (controller_.Busy()) {
+            drawing_.Drawn(Clock::now());
+            SubscribeFrames();
+        } else {
+            UnsubscribeFrames();
+        }
         PumpSettingsSave();
 
-        // The status window shows only while a cycle runs and for a few seconds after it ends
-        // (no extra UI over the game while playing). It never takes the mouse while the cycle
+        // Shown only while a cycle runs and a few seconds after it. It never takes the mouse while the cycle
         // drives input, so it cannot catch one of the cycle's own clicks.
         const auto now = Clock::now();
         const bool cycleActive = controller_.Busy() || controller_.StashCycleActive();

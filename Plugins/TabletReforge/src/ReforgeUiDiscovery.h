@@ -32,9 +32,19 @@ struct BenchTargets {
     BenchNode panel, button, output;
 };
 
-// Two controls at the same place (centres within 12 px): the same control republished.
-inline bool SameUiPoint(const BenchNode& a, const BenchNode& b) {
-    return std::abs(a.CenterX() - b.CenterX()) <= 12 && std::abs(a.CenterY() - b.CenterY()) <= 12;
+// The game's UI scale for the pixel bounds of the bench and stash discovery: the game window's client
+// height over 1080, the height the bounds were measured at (the game's UI grows and shrinks with the
+// window height; live 1.0 stash reads at 1080 and 600 px). Unscaled bounds miss the Tablets pane in a
+// small window (a page area of 354 px against a floor of 400) and the bench in a high one (a slot of
+// 244x454 px at 2160 against a cap of 240x320). Not a finite positive height: 1.
+inline float UiScaleForHeight(float clientHeight) {
+    return std::isfinite(clientHeight) && clientHeight > 0.f ? clientHeight / 1080.f : 1.f;
+}
+inline float UsableScale(float scale) { return std::isfinite(scale) && scale > 0.f ? scale : 1.f; }
+
+// Two controls at the same place (centres within 12 px at 1080, `scale`): the same control republished.
+inline bool SameUiPoint(const BenchNode& a, const BenchNode& b, float scale) {
+    return std::abs(a.CenterX() - b.CenterX()) <= 12 * scale && std::abs(a.CenterY() - b.CenterY()) <= 12 * scale;
 }
 
 // b lies inside a grown by `margin` on every side.
@@ -111,16 +121,17 @@ inline std::optional<size_t> TopLevelAncestor(const std::vector<BenchNode>& node
 
 // The bench's output slot found by its shape: the slot above the middle one of three equally sized,
 // evenly spaced input slots in one row, the Reforge button below that middle slot. Two different
-// candidates are ambiguous: no target.
-inline std::optional<BenchNode> StructuralBenchOutput(const std::vector<BenchNode>& raw, const BenchNode& button) {
+// candidates are ambiguous: no target. The pixel bounds are those at 1080, `scale` theirs here.
+inline std::optional<BenchNode> StructuralBenchOutput(const std::vector<BenchNode>& raw, const BenchNode& button,
+                                                      float scale) {
     // Slot-shaped nodes above the button, one per place (the largest of a republished stack).
     std::vector<BenchNode> slots;
     for (const auto& node : raw) {
-        if (node.w < 28 || node.w > 240 || node.h < 28 || node.h > 320 ||
+        if (node.w < 28 * scale || node.w > 240 * scale || node.h < 28 * scale || node.h > 320 * scale ||
             node.w / node.h < .4f || node.w / node.h > 1.2f || node.y + node.h >= button.CenterY())
             continue;
         const auto same = std::find_if(slots.begin(), slots.end(),
-            [&](const auto& other) { return SameUiPoint(other, node); });
+            [&](const auto& other) { return SameUiPoint(other, node, scale); });
         if (same == slots.end()) slots.push_back(node);
         else if (node.w * node.h > same->w * same->h) *same = node;
     }
@@ -133,8 +144,8 @@ inline std::optional<BenchNode> StructuralBenchOutput(const std::vector<BenchNod
             for (const auto& right : slots) {
                 if (!(left.CenterX() < middle.CenterX() && middle.CenterX() < right.CenterX()) ||
                     !similar(left, middle) || !similar(middle, right) ||
-                    std::abs(left.CenterY() - middle.CenterY()) > 10 ||
-                    std::abs(right.CenterY() - middle.CenterY()) > 10)
+                    std::abs(left.CenterY() - middle.CenterY()) > 10 * scale ||
+                    std::abs(right.CenterY() - middle.CenterY()) > 10 * scale)
                     continue;
                 const float gapLeft = middle.CenterX() - left.CenterX();
                 const float gapRight = right.CenterX() - middle.CenterX();
@@ -146,7 +157,7 @@ inline std::optional<BenchNode> StructuralBenchOutput(const std::vector<BenchNod
                         std::abs(output.CenterX() - middle.CenterX()) > middle.w * .3f ||
                         std::abs(button.CenterX() - middle.CenterX()) > middle.w * .4f)
                         continue;
-                    if (found && !SameUiPoint(*found, output)) return std::nullopt;
+                    if (found && !SameUiPoint(*found, output, scale)) return std::nullopt;
                     found = output;
                 }
             }
@@ -160,8 +171,10 @@ inline std::optional<BenchNode> StructuralBenchOutput(const std::vector<BenchNod
 // exactly, never as a substring of the title. The panel is a common ancestor of the button and a
 // title, or an ancestor of the button named like a reforge panel/bench/window or titled like the
 // bench. The output is the one descendant named like a result/output, else the structural slot.
-// Two benches at different places are ambiguous: no target, no click.
+// Two benches at different places are ambiguous: no target, no click. The pixel bounds follow the
+// window's height.
 inline std::optional<BenchTargets> DiscoverBench(const std::vector<BenchNode>& nodes, float width, float height) {
+    const float s = UiScaleForHeight(height);
     std::optional<BenchTargets> found;
     for (size_t buttonIndex = 0; buttonIndex < nodes.size(); ++buttonIndex) {
         if (!GameText::IsReforgeButtonText(nodes[buttonIndex].text)) continue;
@@ -187,35 +200,55 @@ inline std::optional<BenchTargets> DiscoverBench(const std::vector<BenchNode>& n
         for (const size_t panelIndex : panels) {
             const auto& panel = nodes[panelIndex];
             const auto& button = nodes[buttonIndex];
-            if (panel.w < 200 || panel.h < 200 || panel.x < 0 || panel.y < 0 ||
+            if (panel.w < 200 * s || panel.h < 200 * s || panel.x < 0 || panel.y < 0 ||
                 panel.x + panel.w > width + 1 || panel.y + panel.h > height + 1 ||
-                panel.w * panel.h >= width * height * .8f || !UiInsideExpanded(panel, button, 64) ||
-                button.w < 35 || button.w > 500 || button.h < 10 || button.h > 150)
+                panel.w * panel.h >= width * height * .8f || !UiInsideExpanded(panel, button, 64 * s) ||
+                button.w < 35 * s || button.w > 500 * s || button.h < 10 * s || button.h > 150 * s)
                 continue;
 
             std::vector<BenchNode> descendants, namedOutputs;
             for (size_t i = 0; i < nodes.size(); ++i) {
                 if (i == panelIndex || !Descendant(nodes, i, panelIndex) ||
-                    !UiInsideExpanded(panel, nodes[i], 64) || nodes[i].w < 10 || nodes[i].h < 10)
+                    !UiInsideExpanded(panel, nodes[i], 64 * s) || nodes[i].w < 10 * s || nodes[i].h < 10 * s)
                     continue;
                 descendants.push_back(nodes[i]);
                 const auto name = ToLowerCopy(nodes[i].name);
                 if ((ContainsCI(name, "result") || ContainsCI(name, "output")) &&
-                    nodes[i].w <= 200 && nodes[i].h <= 200)
+                    nodes[i].w <= 200 * s && nodes[i].h <= 200 * s)
                     namedOutputs.push_back(nodes[i]);
             }
             std::optional<BenchNode> output;
-            if (namedOutputs.empty()) output = StructuralBenchOutput(descendants, button);
+            if (namedOutputs.empty()) output = StructuralBenchOutput(descendants, button, s);
             else if (namedOutputs.size() == 1) output = namedOutputs.front();
-            if (!output || SameUiPoint(button, *output)) continue;
+            if (!output || SameUiPoint(button, *output, s)) continue;
 
             const BenchTargets candidate{panel, button, *output};
-            if (found && (!SameUiPoint(found->button, candidate.button) ||
-                          !SameUiPoint(found->output, candidate.output)))
+            if (found && (!SameUiPoint(found->button, candidate.button, s) ||
+                          !SameUiPoint(found->output, candidate.output, s)))
                 return std::nullopt;
             found = candidate;
         }
     }
     return found;
+}
+
+// The walk shows the bench's window, whether or not DiscoverBench knows its controls: its Reforge button's
+// text, or its title outside the bench's name label in the world (an element named after the bench, on
+// screen with the window closed too).
+inline bool BenchWindowShown(const std::vector<BenchNode>& nodes) {
+    const auto inWorldLabel = [&](size_t index) {
+        for (size_t step = 0; step < nodes.size() && index < nodes.size(); ++step) {
+            if (TabletHelper::NormalizeIdentifier(nodes[index].name).find("reforgingbench") != std::string::npos) return true;
+            if (nodes[index].parent < 0) return false;
+            index = static_cast<size_t>(nodes[index].parent);
+        }
+        return false;
+    };
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        if (nodes[i].text.empty()) continue;
+        if (GameText::IsReforgeButtonText(nodes[i].text)) return true;
+        if (GameText::IsBenchTitleText(nodes[i].text) && !inWorldLabel(i)) return true;
+    }
+    return false;
 }
 } // namespace TabletReforge

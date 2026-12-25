@@ -3,18 +3,18 @@
 // Precursor Tablet bonus catalog.
 // A bonus maps a stable internal mod Id (e.g. "TowerBreachBossChance") to the
 // lang/en.json keys of its label and category. Matching is by internal mod
-// identity only (never by translated tooltip text), because several bonuses can
-// share wording.
+// identity only, never by tooltip text: several bonuses share wording.
 //
 // Label keys are built here: "bonus_<Id>", or "bonus_<Id>_<type>" where a type
 // words a common bonus its own way (lang/dynamic_prefixes.txt lists "bonus_", and
-// tests/test_logic.cpp checks that every key built exists in lang/en.json). The
-// English labels in lang/en.json follow the in-game tooltip text (patch 0.5.5).
+// the plugin's tests check that every key built exists in lang/en.json). The
+// labels follow the in-game tooltip text of each client language. Every id is a
+// mod of the current game version (tools/tablet_reforge_game_text/gen.py refuses
+// one that is not); an older id in saved rules is renamed or dropped (CurrentBonusId).
 //
 // Per-type list = that type's specific bonuses + the shared common bonuses,
 // de-duplicated by Id (first wins, so a type may override a common label) and
-// ordered by category, then Id; the settings tab sorts each category by its
-// label in the program language. Global = the union across every type.
+// ordered by category, then Id. Global = the union across every type.
 
 #include "TabletTypes.h"
 
@@ -84,8 +84,7 @@ inline const std::vector<Bonus>& CommonBonuses() {
         B("TowerRarePackIncrease", kCommon),
         B("TowerMagicPackIncrease", kCommon),
         B("TowerPackSizeIncrease", kCommon),
-        B("TowerRareMonsterSurpassing", kCommon),
-        B("TowerReducedPackSize", kCommon),
+        B("TowerRareAdditionalModChance", kCommon),
         B("TowerRareChestCount", kCommon),
         B("TowerAdditionalStoneCircle", kCommon),
         B("TowerAdditionalExile", kCommon),
@@ -113,7 +112,28 @@ inline std::vector<Bonus> SpecificBonuses(const std::string& typeKey) {
             B("UniqueBiomeTabletWater", kUnique),
             B("UniqueBiomeTabletDesert", kUnique),
             B("UniqueBiomeTabletGrass", kUnique),
+            B("UniqueBiomeTabletSwamp", kUnique),
             B("UniqueMapsAddIrridiationWhenCompleting", kUnique),
+            B("UniqueMapsAccessedWithoutConnection", kUnique),
+            // The Conquerors unique tablets. The mod every one of them has (it cannot be used on
+            // Hunting Grounds) is left out: it tells none of them apart.
+            B("UniqueTabletConquerorsSpecialVampireBeyond", kUnique),
+            B("UniqueTabletConquerorsSpecialVampireRogueExiles", kUnique),
+            B("UniqueTabletConquerorsSpecialVampireShrines", kUnique),
+            B("UniqueTabletConquerorsSpecialVampireAzmeriSpirit", kUnique),
+            B("UniqueTabletConquerorsSpecialVampireEssence", kUnique),
+            B("UniqueTabletConquerorsSpecialVampireStoneCircle", kUnique),
+            B("UniqueTabletConquerorsSpecialVampireStrongbox", kUnique),
+            B("UniqueTabletConquerorsSpecialVampireAllChance", kUnique),
+            B("UniqueTabletConquerorsSpecialVampireWildwood", kUnique),
+            B("UniqueTabletConquerorsAdditionalPacksCrowbell", kUnique),
+            B("UniqueTabletConquerorsAdditionalPacksMudburrowerhead", kUnique),
+            B("UniqueTabletConquerorsAdditionalPacksChimerawetlands", kUnique),
+            B("UniqueTabletConquerorsAdditionalPacksRathbreaker", kUnique),
+            B("UniqueTabletConquerorsAdditionalPacksQuadrilla", kUnique),
+            B("UniqueTabletConquerorsAdditionalPacksMutantbird", kUnique),
+            B("UniqueTabletConquerorsAdditionalPacksShakari", kUnique),
+            B("UniqueTabletConquerorsAdditionalPacksGreatWhiteOne", kUnique),
         };
     }
     if (typeKey == TypeKeys::Breach) {
@@ -177,6 +197,7 @@ inline std::vector<Bonus> SpecificBonuses(const std::string& typeKey) {
             B("TowerAbyssEffectivenessPerChasm", kMechanic),
             B("TowerAbyssRareMonsterIncrease", kMechanic),
             B("TowerAbyssMonsterIncrease", kMechanic),
+            B("UniqueMapAbyssOverrun", kUnique),
         };
     }
     if (typeKey == TypeKeys::Ritual) {
@@ -258,8 +279,16 @@ inline const std::unordered_map<std::string, std::vector<Bonus>>& Catalog() {
 
 }  // namespace detail
 
-// Bonuses selectable for a given tablet type (or Global). Empty if the key is
-// not a known tablet type.
+// The id a saved rule means today. "" for an id that never named a mod of the game:
+// it is dropped, as no tablet can carry it.
+inline std::string CurrentBonusId(const std::string& saved) {
+    const std::string id = NormalizeIdentifier(saved);
+    if (id == "towerraremonstersurpassing") return "TowerRareAdditionalModChance";
+    if (id == "towerreducedpacksize") return {};
+    return saved;
+}
+
+// Bonuses selectable for a tablet type (or Global); empty for an unknown key.
 inline const std::vector<Bonus>& GetBonusesFor(const std::string& typeKey) {
     static const std::vector<Bonus> kEmpty;
     const auto& cat = detail::Catalog();
@@ -267,13 +296,8 @@ inline const std::vector<Bonus>& GetBonusesFor(const std::string& typeKey) {
     return it != cat.end() ? it->second : kEmpty;
 }
 
-inline bool IsKnownType(const std::string& key) {
-    return detail::Catalog().find(key) != detail::Catalog().end();
-}
-
-// Look up a single bonus definition by Id within a type's (or Global's) list.
-// Hashed by normalised id, built once (the matcher calls this for every selected
-// bonus of every tablet it evaluates).
+// One bonus by Id within a type's (or Global's) list. Hashed by normalised id: the
+// matcher calls this for every selected bonus of every tablet it evaluates.
 inline const Bonus* FindBonus(const std::string& typeKey, const std::string& id) {
     using Index = std::unordered_map<std::string, std::unordered_map<std::string, const Bonus*>>;
     static const Index index = [] {

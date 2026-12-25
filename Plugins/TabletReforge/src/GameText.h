@@ -5,9 +5,8 @@
 // LOCALIZED; only control names and metadata paths are locale-independent. These matchers
 // compare against the strings the game itself shows in all ten client languages
 // (GameText.generated.h, written by tools/tablet_reforge_game_text/gen.py), never a guessed
-// translation, and normalize both sides the same Unicode-aware way: lowercase (invariant),
-// letters and digits only. On pure ASCII input Normalize equals TabletTypes.h's
-// NormalizeIdentifier, so English matching is unchanged.
+// translation. Both sides are normalized the same Unicode-aware way: lowercase (invariant),
+// letters and digits only; on pure ASCII input that is TabletTypes.h's NormalizeIdentifier.
 
 #include "GameText.generated.h"
 
@@ -74,10 +73,10 @@ inline std::string FoldCase(std::string_view text) {
     return WideToUtf8(LowerWide(Utf8ToWide(text)));
 }
 
-// Lowercase letters and digits only, UTF-8: "Reforging Bench" -> "reforgingbench",
-// "재련 작업대" -> "재련작업대", "[Освящено]" -> "освящено". Letters are what Windows types
-// C1_ALPHA (katakana, hangul, Thai vowel and tone marks included: IsCharAlphaNumericW refuses
-// katakana), digits C1_DIGIT; a surrogate pair (a supplementary character) is kept whole.
+// Lowercase letters and digits only, UTF-8: "Forgemaster's Bench" -> "forgemastersbench",
+// "균열 서판" -> "균열서판". Letters are what Windows types C1_ALPHA (katakana, hangul, Thai vowel
+// and tone marks included: IsCharAlphaNumericW refuses katakana), digits C1_DIGIT; a surrogate
+// pair (a supplementary character) is kept whole.
 inline std::string Normalize(std::string_view text) {
     if (text.empty()) return {};
     if (IsAscii(text)) {   // NormalizeIdentifier's exact result, without a Windows call
@@ -159,8 +158,8 @@ inline bool ContainsAny(std::string_view normalized, const std::vector<std::stri
     });
 }
 
-// Exact (normalized) equality, never a substring: the Thai button "หลอม" is inside the title
-// "โต๊ะหลอม", the Korean "재련" inside "재련 작업대", the Japanese "リフォージ" inside "リフォージベンチ".
+// Exact (normalized) equality, never a substring: the Thai button "หลอม" is inside the bench
+// title "โต๊ะผู้คุมโรงหลอม".
 inline bool IsReforgeButtonText(std::string_view text) { return EqualsAny(Normalize(text), Words().reforgeButtons); }
 inline bool IsBenchTitleText(std::string_view text) { return EqualsAny(Normalize(text), Words().benchTitles); }
 inline bool IsTabletsSubtabText(std::string_view text) { return EqualsAny(Normalize(text), Words().tabletsSubtabs); }
@@ -170,8 +169,8 @@ inline bool IsFragmentsSubtabText(std::string_view text) { return EqualsAny(Norm
 inline bool TabNameLooksLikeTablets(std::string_view name) { return ContainsAny(Normalize(name), Words().tabletWords); }
 inline bool TabNameLooksLikeFragments(std::string_view name) { return ContainsAny(Normalize(name), Words().fragmentsWords); }
 
-// The Sanctified marker in any client language (tooltip node, Ctrl+C text, mod text). A false
-// hit only leaves a tablet alone, so a contains test over the whole text is the safe side.
+// The Sanctified marker in any client language (tooltip node, Ctrl+C text, mod text). A contains
+// test over the whole text is the safe side: a false hit never lets a tablet be reforged.
 inline bool HasSanctifiedMarkerNormalized(std::string_view normalized) {
     return ContainsAny(normalized, Words().sanctifiedWords);
 }
@@ -219,13 +218,12 @@ inline bool TabNameConfigured(std::string_view configured) { return !TrimSpaces(
 // The stash tab the cycle opens, as an index into `names` (the open stash's tab names in tab
 // order), or -1.
 //   - `configured` (the "tablet stash tab name" setting) set: the tab whose whole name is it,
-//     case-insensitively (Unicode), edge spaces ignored; none: -1 (since 1.1.5 the cycle says so
-//     instead of silently working in a tab the automatic choice picks).
-//   - not set (automatic), the first tab that matches, skipping the positions in `skipped` (the tabs this
-//     cycle found to show no Tablets subtab; by tab, not by name, so a tab named like a skipped one is
-//     still tried):
-//       1. a tab whose name mentions tablets in any client language (TabNameLooksLikeTablets);
-//       2. a tab whose name contains any language's Fragments word.
+//     case-insensitively (Unicode), edge spaces ignored, `skipped` or not. None: -1, never the
+//     automatic choice, so the cycle tells the user.
+//   - not set (automatic): the first tab whose name mentions tablets in any client language, else
+//     the first whose name contains any language's Fragments word. `skipped`: the positions of the
+//     tabs this cycle found to show no Tablets subtab (by position, not by name, so a tab named
+//     like a skipped one is still tried).
 // Picking the wrong tab can never move an item: every stash click needs the Tablets subtab,
 // found by its localized text, under the active tab (TabletStashDiscovery.h DiscoverTabletStash,
 // TabletReforgeController::Ready).
