@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.8
+
+- When the cycle stops because of what is in your clipboard, for example a screenshot, the message says so and what to do: copy any short text and start again.
+
 ## 1.1.7
 
 - The bench is found in game windows higher than about 1520 pixels (2560x1600, 4K).
