@@ -784,6 +784,33 @@ private:
     int fresh_ = 0;
 };
 
+// The bound page gone from the host: its id has answered no reading for kBoundPageGoneMs (a hidden page and one
+// whose grid is not measured do answer). Asking for that id again brings nothing back, so the page is selected
+// and bound again, kMaxPageReselects times for one page at most; then the step's clock stops the cycle.
+inline constexpr int kBoundPageGoneMs = 1000;
+inline constexpr int kMaxPageReselects = 3;
+class BoundPageLoss {
+public:
+    void Reset() { since_ = {}; reselects_ = 0; }   // another page, or a new cycle
+    void Unbound() { since_ = {}; }
+    void Observe(bool answered, Clock::time_point now) {
+        if (answered) since_ = {};
+        else if (since_ == Clock::time_point{}) since_ = now;
+    }
+    // Asked by a step that waits for the page. True: select it again (counted).
+    bool Reselect(Clock::time_point now) {
+        if (since_ == Clock::time_point{} || now - since_ < std::chrono::milliseconds(kBoundPageGoneMs) ||
+            reselects_ >= kMaxPageReselects) return false;
+        since_ = {};
+        ++reselects_;
+        return true;
+    }
+
+private:
+    Clock::time_point since_{};
+    int reselects_ = 0;
+};
+
 // The gate of the withdrawal Ctrl-click of a stash tablet. Its Sanctified verdict (the tooltip's second look,
 // or the game's copy of its text) exists only after the game handled the hover, and the game handles its
 // input in order: every click sent before the hover, the page button's included however late, had taken

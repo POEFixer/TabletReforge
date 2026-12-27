@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.9
+
+- The cycle no longer stops after it goes to the next stash page with "the hovered stash tablet could not be checked within 20 seconds". A page the game had just loaded could be taken for a guild stash tab for a moment. A page that is lost is now selected again.
+
 ## 1.1.8
 
 - When the cycle stops because of what is in your clipboard, for example a screenshot, the message says so and what to do: copy any short text and start again.

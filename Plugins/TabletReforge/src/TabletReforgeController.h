@@ -119,6 +119,7 @@ class TabletReforgeController {
     int stashInventoryId_ = 0;
     TabletReforgeGuards::ScansSinceMark pageBindScans_;
     TabletReforgeGuards::PageSight pageSight_;
+    TabletReforgeGuards::BoundPageLoss pageLoss_;
     // When AwaitPage first saw the page click done ({}: not yet); the proof begins kPageSettleMs later.
     // pageWalked_: the page's UI was walked after the proof became ready (its cells); pageTriedFresh_: the
     // scan count the last binding attempt saw (one attempt per new scan, whatever the walk throttle).
@@ -2163,6 +2164,7 @@ class TabletReforgeController {
     void UnbindStashPage() {
         stashInventoryId_ = 0;
         pageSight_.Reset();
+        pageLoss_.Unbound();
         pageBindScans_.Reset();
         pageClickDoneAt_ = {};
         pageWalked_ = pageMatchFailed_ = false;
@@ -2227,9 +2229,19 @@ class TabletReforgeController {
     TabletStashPageMatch ReadBoundPage(const PluginSDK::Context* c, const std::string& category) {
         if (stashInventoryId_ <= 0 || !stashTargets_) return {};
         const auto reading = c->Inventory.ReadSnapshot(stashInventoryId_);
-        if (!reading.Ready || reading.AreaChangeCounter != area_) return {};
+        const bool answered = reading.Ready && reading.AreaChangeCounter == area_;
+        pageLoss_.Observe(answered, Clock::now());
+        if (!answered) return {};
         const auto view = pageSight_.Observe(reading.ScanStamp, StashPageGridShown(*stashTargets_, reading.Value));
         return MatchBoundStashPage(*stashTargets_, reading.Value, category, view == TabletReforgeGuards::PageView::Shown);
+    }
+    // A step waits for the bound page and the host has it no more (CycleGuards.h BoundPageLoss): the page is
+    // selected and bound again, and the tablet is hovered and checked again, before any click on a cell.
+    bool ReselectGonePage(Clock::time_point now) {
+        if (!pageLoss_.Reselect(now)) return false;
+        RestartStashNavigation(now);
+        status_ = Msg::TrF("status_controls_moved");
+        return true;
     }
     // From now on only a scan of the bound page begun after this moment shows it (CycleGuards.h
     // PageSight::Mark).
@@ -2343,6 +2355,7 @@ class TabletReforgeController {
         // The category stays selected through its six pages; only a new category resets it.
         stashUiPage_ = -1;
         UnbindStashPage();
+        pageLoss_.Reset();
         stashPageRefreshAt_ = {};
         stashMatchFailedAt_ = {};
         if (stashCategory_ < stashCategories_.size()) {
@@ -2938,6 +2951,7 @@ class TabletReforgeController {
             if (match.state == TabletStashPageMatchState::Ambiguous || match.state == TabletStashPageMatchState::Missing) {
                 if (stashMatchFailedAt_ == Clock::time_point{}) stashMatchFailedAt_ = now;
                 stashEmptyConfirmAt_ = {};
+                if (ReselectGonePage(now)) return;
                 status_ = match.state == TabletStashPageMatchState::Ambiguous
                     ? Msg::TrF("status_wait_page_ambiguous")
                     : Msg::TrF("status_wait_page_missing");
@@ -3218,6 +3232,7 @@ class TabletReforgeController {
             switch (TabletReforgeGuards::DecideWithdrawalClick(pageReadable, shownSinceVerdict, inHoveredCell,
                                                                identityRead, sameTablet)) {
                 case TabletReforgeGuards::WithdrawalGate::Wait:
+                    if (ReselectGonePage(now)) return;
                     status_ = Msg::TrF("status_wait_revalidate");
                     if (stashInventoryId_ > 0) RequestScan(c, stashInventoryId_);
                     return;
@@ -3579,6 +3594,7 @@ public:
         stashCycle_ = true; stashStage_ = StashStage::PendingStart;
         stashStartChecked_ = false; stashActionAt_ = Clock::now();
         UnbindStashPage();
+        pageLoss_.Reset();
         stashPageRefreshAt_ = {}; stashMatchFailedAt_ = {};
         stashSessionAddresses_.clear();   // never seeded from the bag (ReforgeInputs.h)
         exclusions_.Clear();

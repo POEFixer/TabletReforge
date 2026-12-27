@@ -89,11 +89,20 @@ inline bool StashPageGridShown(const TabletStashTargets& targets, const PluginSD
         std::abs(inventory.Grid.CellSize - targets.cellSize) <= cellTolerance;
 }
 
+// A page of the player's own stash has one of the game's ids. From 10001 on the ids are the host's: up to desktop
+// 429 a page the game has just loaded is published for a moment as the open guild tab (10002), and nothing answers
+// that id once the host knows the page by its own.
+inline bool IsOwnStashPageId(int inventoryId) {
+    return inventoryId > 0 && inventoryId < PSDK_INVENTORY_ID_RITUAL_SHOP;
+}
+
 // The page's reading agrees with the walked UI page: Empty when neither lists a tablet (an empty item
 // list during a page refresh alone is no proof), Matched when every item is a tablet of the category
-// and the cells are the UI's (or the UI listed none), else Missing.
+// and the cells are the UI's (or the UI listed none), else Missing. An inventory that is no page of the
+// player's own stash is Missing.
 inline TabletStashPageMatchState MatchStashPageContents(const TabletStashTargets& targets,
     const PluginSDK::Inventory& inventory, const std::string& category) {
+    if (!IsOwnStashPageId(inventory.InventoryId)) return TabletStashPageMatchState::Missing;
     const auto uiSlots = TabletStashUiSlots(targets);
     if (inventory.TotalBoxesX != 12 || inventory.TotalBoxesY != 8) return TabletStashPageMatchState::Missing;
     if (inventory.Items.empty())
@@ -128,7 +137,7 @@ inline TabletStashPageMatch MatchVisibleStashPage(const TabletStashTargets& targ
 // lists (a hidden page and the shown one can list the same cells), never matched by its contents.
 inline TabletStashPageMatch MatchBoundStashPage(const TabletStashTargets& targets, const PluginSDK::Inventory& inventory,
     const std::string& category, bool shown) {
-    if (!shown || inventory.InventoryId == 0) return {TabletStashPageMatchState::Missing, {}};
+    if (!shown) return {TabletStashPageMatchState::Missing, {}};
     const auto state = MatchStashPageContents(targets, inventory, category);
     if (state == TabletStashPageMatchState::Missing) return {state, {}};
     return {state, inventory};
