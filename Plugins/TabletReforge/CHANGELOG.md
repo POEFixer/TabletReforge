@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.0
+
+- Built with the plugin SDK headers of POEFixer 438. Nothing changes in what the plugin does.
+
 ## 1.1.9
 
 - The cycle no longer stops after it goes to the next stash page with "the hovered stash tablet could not be checked within 20 seconds". A page the game had just loaded could be taken for a guild stash tab for a moment. A page that is lost is now selected again.
