@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.1
+
+- New: "Relics in your bag" reforges the relics you carry, three of one kind at a time, and leaves the results in your bag. Your stash is not used. Tick the kinds of relics and the modifiers to keep, open the Forgemaster's Bench (or stand near it) and press the button. Reforging destroys the three relics, so make the first run with a few cheap ones.
+- It uses only identified Magic relics, never unique, corrupted, mirrored or Sanctified ones, and keeps every relic with a modifier it does not know. It presses Reforge only after the game itself has switched that button on for exactly these three relics; anything unexpected stops it with the reason. It needs POEFixer 438 or newer.
+- Nothing changes in the tablet cycle.
+
 ## 1.2.0
 
 - Built with the plugin SDK headers of POEFixer 438. Nothing changes in what the plugin does.

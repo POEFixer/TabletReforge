@@ -28,6 +28,10 @@
     <ClInclude Include="src\InventoryContents.h"><Filter>Source</Filter></ClInclude>
     <ClInclude Include="src\ItemRects.h"><Filter>Source</Filter></ClInclude>
     <ClInclude Include="src\ReforgeDefaults.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\RelicMods.generated.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\RelicReforge.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\RelicSettings.h"><Filter>Source</Filter></ClInclude>
+    <ClInclude Include="src\RelicTexts.h"><Filter>Source</Filter></ClInclude>
     <ClInclude Include="src\ReforgeInputs.h"><Filter>Source</Filter></ClInclude>
     <ClInclude Include="src\ReforgePlan.h"><Filter>Source</Filter></ClInclude>
     <ClInclude Include="src\ReforgeUiDiscovery.h"><Filter>Source</Filter></ClInclude>

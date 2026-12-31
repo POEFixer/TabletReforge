@@ -7,6 +7,7 @@
 #include "lang_en.generated.h"          // the embedded English: once per DLL, after PluginSDK.h
 #include "TabletStashDiscovery.h"
 #include "ReforgeDefaults.h"
+#include "RelicSettings.h"
 #include "SettingsFile.h"
 #include "../../../POEFixer/imgui/IconsFontAwesome6.h"
 #include "../../../POEFixer/imgui/imgui.h"
@@ -27,9 +28,9 @@
 POEFIXER_PLUGIN_INFO(
     "TabletReforge",
     "Tablet Reforge",
-    "1.2.0",
+    "1.2.1",
     "v1sualxD, Omer Faruk ARPA, POEFixer",
-    "Runs the tablet reforge cycle: takes tablets from your stash, reforges trios at the Forgemaster's Bench and puts the results back.")
+    "Reforges trios at the Forgemaster's Bench: tablets from your stash and back into it, or the relics you carry in your bag.")
 
 namespace TabletReforgeText {
 const char* EnglishText(const char* key) {
@@ -127,6 +128,48 @@ std::string SliderFormat(const std::string& text) {
     return format;
 }
 
+// A tick box with its whole name beside it, wrapped to the card (many names share a long beginning, so a
+// shortened one would not tell them apart); a click on the name toggles too. toggled: `value` was changed.
+struct TickRow { bool toggled = false, hovered = false; };
+TickRow WrappedTick(const char* id, const char* label, bool& value) {
+    TickRow row;
+    ImGui::PushID(id);
+    row.toggled = ImGui::Checkbox("##keep", &value);
+    const bool boxHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort);
+    ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
+    ImGui::AlignTextToFramePadding();
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextUnformatted(label);
+    ImGui::PopTextWrapPos();
+    if (ImGui::IsItemClicked()) {   // never while disabled: a disabled item is not hovered
+        value = !value;
+        row.toggled = true;
+    }
+    row.hovered = boxHovered ||
+        ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort);
+    ImGui::PopID();
+    return row;
+}
+
+// A tooltip of plain text for a row WrappedTick drew.
+void RowTip(const std::string& text) {
+    ImGui::BeginTooltip();
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30.0f);
+    ImGui::TextUnformatted(text.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::EndTooltip();
+}
+
+// The game's own text of a relic or a relic modifier in the program language (English for one the game does
+// not have).
+const char* RelicText(const TabletReforge::RelicData::Texts& texts) {
+    using TabletReforge::RelicData::kLanguages;
+    const std::string_view wanted = I18n::Language();
+    auto at = std::find(kLanguages.begin(), kLanguages.end(), wanted);
+    if (at == kLanguages.end()) at = std::find(kLanguages.begin(), kLanguages.end(), std::string_view("en"));
+    return texts[static_cast<size_t>(at - kLanguages.begin())];
+}
+
 // `needle` is already case-folded.
 bool ModMatches(const std::string& needle, const char* shown, const TabletHelper::Bonus& bonus) {
     using TabletReforge::GameText::FoldCase;
@@ -146,6 +189,7 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
     int executionSpeed_ = 15;
     int minimumUses_ = 1;
     std::vector<TypeConfig> types_ = TabletReforgeDefaults::NewInstallTypes();
+    TabletReforge::RelicRules relics_;   // a new install uses no kind of relic
     std::string bonusSearch_;
     std::array<char, 128> tabletTabName_{};   // "" = automatic (GameText::SelectTabletStashTab)
     // The in-game status window: while a cycle runs and kStatusLingerMs after it ends.
@@ -194,6 +238,8 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
         int speed = 15, uses = 1;
         auto types = TabletReforgeDefaults::NewInstallTypes();
         std::array<char, 128> tabName{};
+        TabletReforge::RelicRules relics;
+        if (settings.contains("relics")) relics = TabletReforge::RelicRulesFromJson(settings["relics"]);
         if (settings.contains("execution_speed") && settings["execution_speed"].is_number_integer())
             speed = std::clamp(settings["execution_speed"].get<int>(), 0, 50);
         if (settings.contains("minimum_uses") && settings["minimum_uses"].is_number_integer())
@@ -210,6 +256,7 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
         minimumUses_ = uses;
         types_ = std::move(types);
         tabletTabName_ = tabName;
+        relics_ = std::move(relics);
         return true;
     }
 
@@ -230,6 +277,7 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
             if (type.key != TabletHelper::TypeKeys::Global)
                 settings["categories"][type.key] = type.enabled;
         settings["type_filters"] = TabletHelperConfig::SerializeTypes(types_);
+        settings["relics"] = TabletReforge::RelicRulesToJson(relics_);
         return settings.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
     }
 
@@ -270,40 +318,61 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
         const auto timing = TabletReforgeDefaults::TimingForSpeed(executionSpeed_);
         controller_.RequestStashCycle(ctx(), types_, RarityMask(), timing.transferDelayMs, timing.inputPulseMs,
             std::string(tabletTabName_.data()));
-        // A host too old for the cycle: the status line names the version; the log names the call.
+        LogMissingCapability();
+    }
+    void StartRelicCycle() {
+        const auto timing = TabletReforgeDefaults::TimingForSpeed(executionSpeed_);
+        controller_.RequestRelicCycle(ctx(), relics_, timing.transferDelayMs, timing.inputPulseMs);
+        LogMissingCapability();
+    }
+    // A host too old for the cycle: the status line names the version; the log names the call.
+    void LogMissingCapability() {
         const char* missing = controller_.MissingHostCapability();
         if (missing && missing != loggedMissingCapability_)
             ctx()->Log.Warn((std::string("TabletReforge: this POEFixer lacks ") + missing +
-                "; the cycle needs POEFixer " + std::to_string(TabletReforgeGuards::kRequiredHostVersion) +
+                "; the cycle needs POEFixer " + std::to_string(controller_.NeededHostVersion()) +
                 " or newer.").c_str());
         loggedMissingCapability_ = missing;
+    }
+
+    // The controller's status line in the program language.
+    std::string StatusText() const {
+        return Msg::Render(controller_.Status(), [this](const char* key) { return I18n::Tr(controller_.TextKey(key)); });
+    }
+    // On the card of the cycle that runs or ran last.
+    void DrawStatus(TabletReforge::CycleKind kind) {
+        if (controller_.Kind() != kind) return;
+        ImGui::Spacing();
+        if (controller_.Busy())
+            Ui::StatusPill(I18n::Tr("cycle_running"), ImGui::ColorConvertFloat4ToU32(Ui::Colors().Accent));
+        // A Stop reason reads in the warning colour; progress and results in the normal one.
+        const auto& status = controller_.Status();
+        StatusLine(StatusText(), status.key && std::strncmp(status.key, "stop_", 5) == 0);
+    }
+    // A wide button with an icon, which goes when the label would not fit the card (a long translation, a large
+    // font).
+    static bool WideButton(const char* icon, const char* text, const char* id) {
+        const float em = ImGui::GetFontSize();
+        const float avail = ImGui::GetContentRegionAvail().x;
+        std::string label = IconLabel(icon, text, id);
+        if (Ui::ButtonWidth(label.c_str()) > avail) label = std::string(text) + "###" + id;
+        const float width = (std::min)(avail, (std::max)(Ui::ButtonWidth(label.c_str()) + em * 2.0f, em * 14.0f));
+        return ImGui::Button(label.c_str(), ImVec2(width, ImGui::GetFrameHeight() * 1.5f));
     }
 
     void DrawCycleCard() {
         Ui::BeginCard("##cycle");
         Ui::Heading(ICON_FA_ROTATE, I18n::Tr("cycle_title"), I18n::Tr("cycle_help"));
 
-        const bool busy = controller_.Busy();
-        const float em = ImGui::GetFontSize();
-        const float avail = ImGui::GetContentRegionAvail().x;
-        // The icon goes when the label would not fit the card (a long translation, a large font).
-        std::string startLabel = IconLabel(ICON_FA_PLAY, I18n::Tr("cycle_start"), "start");
-        if (Ui::ButtonWidth(startLabel.c_str()) > avail) startLabel = std::string(I18n::Tr("cycle_start")) + "###start";
-        const float width = (std::min)(avail, (std::max)(Ui::ButtonWidth(startLabel.c_str()) + em * 2.0f, em * 14.0f));
         // Without the user's settings file the keep filters are missing: no cycle (SettingsFileGuard).
-        ImGui::BeginDisabled(!running_ || busy || settingsFile_.Guard().Holding());
-        if (ImGui::Button(startLabel.c_str(), ImVec2(width, ImGui::GetFrameHeight() * 1.5f))) StartCycle();
+        ImGui::BeginDisabled(!running_ || controller_.Busy() || settingsFile_.Guard().Holding());
+        if (WideButton(ICON_FA_PLAY, I18n::Tr("cycle_start"), "start")) StartCycle();
         ImGui::EndDisabled();
         Ui::Tip(running_ ? I18n::Tr("cycle_start_tip") : I18n::Tr("cycle_not_enabled"));
         if (!running_) Ui::Hint(I18n::Tr("cycle_not_enabled"));
         DrawSettingsFileWarning();
 
-        ImGui::Spacing();
-        if (busy) Ui::StatusPill(I18n::Tr("cycle_running"), ImGui::ColorConvertFloat4ToU32(Ui::Colors().Accent));
-        // A Stop reason reads in the warning colour; progress and results in the normal one.
-        const auto& status = controller_.Status();
-        const bool stopped = status.key && std::strncmp(status.key, "stop_", 5) == 0;
-        StatusLine(Msg::Render(status, I18n::Tr), stopped);
+        DrawStatus(TabletReforge::CycleKind::Tablets);
 
         ImGui::Spacing();
         WarningLine((std::string(ICON_FA_TRIANGLE_EXCLAMATION) + "  " + I18n::Tr("cycle_return_warning")).c_str());
@@ -482,24 +551,8 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
                 }
                 bool selected = std::find(type->selectedBonusIds.begin(), type->selectedBonusIds.end(), bonus->Id) !=
                     type->selectedBonusIds.end();
-                // The whole name, wrapped to the card beside its box (many names share a long
-                // beginning, so a shortened one would not tell them apart); a click on it toggles too.
-                ImGui::PushID(bonus->Id.c_str());
-                bool toggled = ImGui::Checkbox("##keep", &selected);
-                const bool boxHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort);
-                ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
-                ImGui::AlignTextToFramePadding();
-                ImGui::PushTextWrapPos(0.0f);
-                ImGui::TextUnformatted(label);
-                ImGui::PopTextWrapPos();
-                if (ImGui::IsItemClicked()) {   // never while disabled: a disabled item is not hovered
-                    selected = !selected;
-                    toggled = true;
-                }
-                const bool hovered = boxHovered ||
-                    ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort);
-                ImGui::PopID();
-                if (toggled) {
+                const TickRow row = WrappedTick(bonus->Id.c_str(), label, selected);
+                if (row.toggled) {
                     if (selected) type->selectedBonusIds.push_back(bonus->Id);
                     else {
                         type->selectedBonusIds.erase(std::remove(type->selectedBonusIds.begin(), type->selectedBonusIds.end(), bonus->Id), type->selectedBonusIds.end());
@@ -508,13 +561,8 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
                     }
                     MarkSettingsChanged();
                 }
-                if (hovered) {   // the box or the name: the mod id (the name is shown whole)
-                    ImGui::BeginTooltip();
-                    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30.0f);
-                    ImGui::TextUnformatted(I18n::TrF("bonuses_mod_id", { { "id", bonus->Id } }).c_str());
-                    ImGui::PopTextWrapPos();
-                    ImGui::EndTooltip();
-                }
+                // The box or the name: the mod id (the name is shown whole).
+                if (row.hovered) RowTip(I18n::TrF("bonuses_mod_id", { { "id", bonus->Id } }));
                 ++shown;
             }
             if (shown == 0) Ui::Hint(I18n::Tr("keep_no_match"));
@@ -524,6 +572,120 @@ class TabletReforgePlugin : public PluginSDK::Plugin {
         ImGui::EndDisabled();
         Ui::EndCard();
         ImGui::Spacing();
+    }
+
+    // The relic run: its button, the kinds it may use and the modifiers that keep a relic.
+    void DrawRelicsCard() {
+        using namespace TabletReforge;
+        Ui::BeginCard("##relics");
+        Ui::Heading(ICON_FA_GEM, I18n::Tr("relic_title"), I18n::Tr("relic_help"));
+        Ui::Hint(I18n::Tr("relic_new"));
+
+        ImGui::BeginDisabled(!running_ || controller_.Busy() || settingsFile_.Guard().Holding());
+        if (WideButton(ICON_FA_PLAY, I18n::Tr("relic_start"), "startRelics")) StartRelicCycle();
+        ImGui::EndDisabled();
+        Ui::Tip(running_ ? I18n::Tr("relic_start_tip") : I18n::Tr("cycle_not_enabled"));
+        DrawStatus(CycleKind::BagRelics);
+
+        ImGui::Spacing();
+        WarningLine((std::string(ICON_FA_TRIANGLE_EXCLAMATION) + "  " + I18n::Tr("relic_warning")).c_str());
+        Ui::Hint(I18n::Tr("relic_never"));
+
+        ImGui::Spacing();
+        ImGui::BeginDisabled(SettingsLocked());
+        DrawRelicKinds();
+        DrawRelicKeep();
+        ImGui::EndDisabled();
+        Ui::EndCard();
+        ImGui::Spacing();
+    }
+    void DrawRelicKinds() {
+        using namespace TabletReforge;
+        const ImGuiStyle& style = ImGui::GetStyle();
+        float labelWidth = 0.0f;
+        for (size_t i = 0; i < kRelicBases.size(); ++i)
+            if (BenchTakesBase(i)) labelWidth = (std::max)(labelWidth, ImGui::CalcTextSize(RelicText(kRelicBases[i].names)).x);
+        const float cellWidth = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + labelWidth + style.ItemSpacing.x * 2.0f;
+        const int columns = std::clamp(static_cast<int>(ImGui::GetContentRegionAvail().x / cellWidth), 1, 5);
+        if (ImGui::BeginTable("##relicKinds", columns, ImGuiTableFlags_SizingStretchSame)) {
+            for (size_t i = 0; i < kRelicBases.size(); ++i) {
+                if (!BenchTakesBase(i)) continue;
+                ImGui::TableNextColumn();
+                if (Ui::Check(RelicText(kRelicBases[i].names), RelicBaseKey(i).c_str(), &relics_.kinds[i],
+                              I18n::Tr("relic_kind_tip")))
+                    MarkSettingsChanged();
+            }
+            ImGui::EndTable();
+        }
+        if (!AnyRelicKind(relics_)) WarningLine(I18n::Tr("relic_kinds_none"));
+    }
+    // The ticked kinds as a bit mask over kRelicBases (RelicFilter::bases).
+    uint32_t TickedRelicKinds() const {
+        uint32_t bits = 0;
+        for (size_t i = 0; i < relics_.kinds.size(); ++i)
+            if (relics_.kinds[i] && TabletReforge::BenchTakesBase(i)) bits |= 1u << i;
+        return bits;
+    }
+    void DrawRelicKeep() {
+        using namespace TabletReforge;
+        const std::string count = Num(static_cast<long long>(relics_.keep.size()));
+        const bool open = Ui::Disclosure(I18n::TrF("relic_keep_header", { { "count", count } }).c_str(), "relicKeep");
+        Ui::Tip(I18n::Tr("relic_keep_tip"));
+        const auto unknownId = [](const std::string& id) { return RelicFilterIndex(id) < 0; };
+        const auto unknown = std::count_if(relics_.keep.begin(), relics_.keep.end(), unknownId);
+        if (unknown > 0) {
+            WarningLine(I18n::TrF("relic_keep_unknown", { { "count", Num(unknown) } }).c_str());
+            std::string label = IconLabel(ICON_FA_TRASH_CAN, I18n::Tr("keep_unknown_remove"), "removeUnknownRelic");
+            if (Ui::ButtonWidth(label.c_str()) > ImGui::GetContentRegionAvail().x)
+                label = IconLabel(ICON_FA_TRASH_CAN, I18n::Tr("keep_unknown_remove_short"), "removeUnknownRelic");
+            if (Ui::SubtleButton(label.c_str())) { std::erase_if(relics_.keep, unknownId); MarkSettingsChanged(); }
+        }
+        if (!open) return;
+        ImGui::Indent();
+        if (relics_.keep.empty()) Ui::Hint(I18n::Tr("relic_keep_none"));
+        if (relics_.keep.size() > 1) {
+            const char* minLabel = I18n::Tr("keep_min_matched");
+            const Ui::LabelColumn col({minLabel});
+            col.Row(minLabel);
+            relics_.minMatched = std::clamp(relics_.minMatched, 1, kMaxRelicAffixes);
+            const std::string format = SliderFormat(I18n::TrF("keep_min_matched_format",
+                { { "value", kNumberMark }, { "total", Num(static_cast<long long>(relics_.keep.size())) } }));
+            ImGui::SliderInt("###relicMinMatched", &relics_.minMatched, 1, kMaxRelicAffixes, format.c_str(),
+                             ImGuiSliderFlags_AlwaysClamp);
+            if (ImGui::IsItemDeactivatedAfterEdit()) MarkSettingsChanged();
+            Ui::Tip(I18n::Tr("relic_min_matched_tip"));
+        }
+        // The modifiers of the ticked kinds (of every kind while none is ticked), and the ticked ones always.
+        const uint32_t kinds = TickedRelicKinds();
+        for (const bool prefix : {true, false}) {
+            ImGui::PushStyleColor(ImGuiCol_Text, Ui::Colors().Accent);
+            ImGui::TextUnformatted(prefix ? I18n::Tr("relic_keep_prefixes") : I18n::Tr("relic_keep_suffixes"));
+            ImGui::PopStyleColor();
+            for (const auto& filter : kRelicFilters) {
+                if (filter.prefix != prefix) continue;
+                const std::string id(filter.id);
+                const auto at = std::find(relics_.keep.begin(), relics_.keep.end(), id);
+                bool selected = at != relics_.keep.end();
+                if (!selected && kinds != 0 && (filter.bases & kinds) == 0) continue;
+                const TickRow row = WrappedTick(id.c_str(), RelicText(filter.texts), selected);
+                if (row.toggled) {
+                    if (selected) relics_.keep.push_back(id);
+                    else relics_.keep.erase(at);
+                    MarkSettingsChanged();
+                }
+                if (row.hovered) RowTip(I18n::TrF("relic_keep_found_on", { { "kinds", KindsOf(filter) } }));
+            }
+        }
+        ImGui::Unindent();
+    }
+    static std::string KindsOf(const TabletReforge::RelicData::RelicFilter& filter) {
+        std::string names;
+        for (size_t i = 0; i < TabletReforge::kRelicBases.size(); ++i) {
+            if (!TabletReforge::BenchTakesBase(i) || !(filter.bases >> i & 1)) continue;
+            if (!names.empty()) names += ", ";
+            names += RelicText(TabletReforge::kRelicBases[i].names);
+        }
+        return names;
     }
 
     void DrawDiagnostics() {
@@ -638,6 +800,7 @@ public:
             DrawWithdrawalCard();
         }
         DrawKeepFiltersCard();
+        DrawRelicsCard();
         DrawDiagnostics();
         ImGui::Spacing();
         Ui::Hint("Originally created by v1sualxD, based on Tablet Helper by Omer Faruk ARPA. Maintained by POEFixer. GPL-3.0.");
@@ -678,7 +841,7 @@ public:
         // A long line (most translations are longer than English) wraps instead of widening
         // the window across the game.
         ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30.0f);
-        ImGui::TextUnformatted(Msg::Render(controller_.Status(), I18n::Tr).c_str());
+        ImGui::TextUnformatted(StatusText().c_str());
         ImGui::PopTextWrapPos();
         if (controller_.Busy()) ImGui::TextUnformatted(I18n::Tr("overlay_esc_stop"));
     }

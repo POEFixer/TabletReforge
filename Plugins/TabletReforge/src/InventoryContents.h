@@ -96,12 +96,11 @@ private:
     std::vector<std::string> sanctified_, results_;
 };
 
-// The reading can tell `item` from every tablet like it: no tablet of the reading with the same
-// properties lacks its mods. A reading that cannot is no evidence of which of them moved.
+// The reading can tell `item` from every item like it: none of the reading with the same properties (path and
+// base among them) lacks its mods. A reading that cannot is no evidence of which of them moved.
 inline bool ReadingCanProve(const std::map<uintptr_t, ReforgeItem>& bag, const ReforgeItem& item) {
     return std::none_of(bag.begin(), bag.end(), [&](const auto& entry) {
-        return !entry.second.modsKnown && LooksLikeTablet(entry.second.path, entry.second.baseType) &&
-            SameTabletProperties(entry.second, item);
+        return !entry.second.modsKnown && SameTabletProperties(entry.second, item);
     });
 }
 } // namespace TabletReforge

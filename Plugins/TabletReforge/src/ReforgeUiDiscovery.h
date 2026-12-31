@@ -30,6 +30,8 @@ struct BenchNode {
 
 struct BenchTargets {
     BenchNode panel, button, output;
+    // The button itself: `button` is its label, the node that carries the text. 0: not told apart.
+    uintptr_t buttonElement = 0;
 };
 
 // The game's UI scale for the pixel bounds of the bench and stash discovery: the game window's client
@@ -166,6 +168,17 @@ inline std::optional<BenchNode> StructuralBenchOutput(const std::vector<BenchNod
     return found;
 }
 
+// The element of the Reforge button, whose label is node `label`: the label's parent when it frames the label
+// and is a button in size (client 1.0: a label of 104x32 in a button of 250x58). A bench's panel is larger.
+inline uintptr_t BenchButtonElement(const std::vector<BenchNode>& nodes, size_t label, float scale) {
+    if (label >= nodes.size() || nodes[label].parent < 0) return 0;
+    const size_t parent = static_cast<size_t>(nodes[label].parent);
+    if (parent >= nodes.size()) return 0;
+    const auto& frame = nodes[parent];
+    if (frame.w > 500 * scale || frame.h > 150 * scale || !UiInsideExpanded(frame, nodes[label], 4 * scale)) return 0;
+    return frame.address;
+}
+
 // The open Reforging Bench: its panel, the Reforge button and the output slot. The button and the
 // bench title are matched by the game's own text in every client language (GameText.h), the button
 // exactly, never as a substring of the title. The panel is a common ancestor of the button and a
@@ -222,7 +235,7 @@ inline std::optional<BenchTargets> DiscoverBench(const std::vector<BenchNode>& n
             else if (namedOutputs.size() == 1) output = namedOutputs.front();
             if (!output || SameUiPoint(button, *output, s)) continue;
 
-            const BenchTargets candidate{panel, button, *output};
+            const BenchTargets candidate{panel, button, *output, BenchButtonElement(nodes, buttonIndex, s)};
             if (found && (!SameUiPoint(found->button, candidate.button, s) ||
                           !SameUiPoint(found->output, candidate.output, s)))
                 return std::nullopt;

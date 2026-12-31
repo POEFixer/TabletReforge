@@ -5,6 +5,9 @@ of **Start automatic cycle** in your hideout takes the tablets of the categories
 stash, reforges them three at a time at the **Forgemaster's Bench** and puts the results back, until no
 trio is left.
 
+It can also reforge the **relics you carry in your bag** (the relics of the Trial of the Sekhemas), without
+using the stash: see "Relics in your bag" below.
+
 ## What the cycle does
 
 1. Opens your stash, the **Tablets** subtab of your Fragment stash tab, and walks the pages of the
@@ -118,6 +121,44 @@ the cycle is doing while it runs and for a few seconds after it ends.
   overlay); a menu open over the game you close yourself with its hotkey, the status line asks for it.
   Nothing else is changed.
 
+## Relics in your bag
+
+**This is new: make the first run with a few cheap relics and watch what it does.** Reforging destroys three
+relics for good.
+
+1. Put the relics you want to use up into your bag. Open the Forgemaster's Bench, or stand near it in your
+   hideout with your inventory closed: the plugin then opens it itself.
+2. In the plugin's tab, on the card **Relics in your bag**, tick the kinds to use (Urn, Seal, Amphora, Vase,
+   Coffer; a new install ticks none) and, under *Modifiers to keep*, the modifiers a relic must not be used up
+   with. *Minimum matched* sets whether one ticked modifier keeps a relic or both of its modifiers have to be
+   ticked.
+3. Press **Reforge relics in my bag** and leave the mouse alone. The run takes three relics of one kind at a
+   time and leaves every result in your bag. It ends when no three usable relics of one kind are left. It never
+   takes anything from your stash and never empties your bag. An open stash is closed first.
+
+What it uses, and what it never touches:
+
+- Only relics that are identified and Magic (the game has no Normal or Rare ones), three of the same kind. A
+  Seal never goes together with two Urns, although they can have the same modifiers.
+- Never a unique, unidentified, corrupted, mirrored or Sanctified relic, and never a result of the same run.
+  Each relic is checked by its tooltip (or its copied text) right before it goes into the bench, as the tablets
+  are.
+- A relic whose modifiers cannot be read, or that has a modifier this version does not know (a game patch added
+  or renamed it), stays in your bag. When nothing can be reforged, the status line counts the relics that were
+  kept and why.
+- Tapestry and Incense relics are too wide for the bench.
+
+The press itself: the run starts with an empty bench. It moves the three relics in and makes sure that your bag
+lost exactly these three and that the bench holds them. Then it waits until the game itself has switched its
+**Reforge** button on, which the game does only for three items it accepts, and it looks at that button once
+more right before the click. When the button stays off, when something else lies in the bench, when your bag has
+no room for the result or when anything changes on the way, it stops without pressing and says why. Relics that
+were already moved then lie in the bench: take them out before you start again.
+
+Esc, moving the mouse during a check or a click, a held key or mouse button, another window in front, the
+POEFixer menu, a closed bench or another POEFixer automation stops the run, as described under Safety. The
+*Transfer speed* setting applies to relics too. The relic run needs POEFixer 438 or newer.
+
 ## Settings
 
 **Automatic cycle**: the Start button, the current status line and the warning about the whole-bag
@@ -153,14 +194,19 @@ version was built from does not have the mod at all (a game patch renamed or add
 with a line naming the mod, its category and its stash page: update Tablet Reforge, or run that
 category with no keep mods selected until then.
 
+**Relics in your bag**: the button for the relic run with its own status line, the kinds to use, and the
+modifiers to keep in the game's own words. The list shows the modifiers the ticked kinds can have; the tooltip
+of each names the relics it is found on. A saved modifier this version does not know counts as present on every
+relic, so it can only keep relics; the card names such modifiers and can remove them.
+
 **Diagnostics** (collapsed): a live debug recording for a bug report. Start it, reproduce the
 problem, stop it; the file is `config/tablet-reforge-live-debug.txt` next to the plugin.
 
 Settings are saved to `config/settings.json` next to the plugin, half a second after you stop
 changing them.
 
-Tablet Reforge needs POEFixer 366 or newer; on an older POEFixer, Start runs nothing and the status
-line names the version to install.
+Tablet Reforge needs POEFixer 366 or newer (its relic run 438); on an older POEFixer, Start runs nothing and
+the status line names the version to install.
 
 ## Languages
 

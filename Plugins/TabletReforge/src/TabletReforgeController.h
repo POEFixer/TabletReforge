@@ -3,6 +3,8 @@
 // (Tick). Every host read costs frame time, so idle ticks read nothing and the cycle keeps its readings per
 // item (mods) and per page (the Tablet stash UI). Every input goes through SendInput behind the guards of
 // CycleGuards.h.
+// A relic run (CycleKind::BagRelics, RelicReforge.h) is the same machine without the stash: the relics of the
+// bag into the bench and the results back into the bag.
 #include "ItemRects.h"
 #include "TabletEligibility.h"
 #include "InventoryContents.h"
@@ -14,6 +16,8 @@
 #include "TooltipCheck.h"
 #include "GameText.h"
 #include "CycleGuards.h"
+#include "RelicReforge.h"
+#include "RelicTexts.h"
 #include "ReforgeDefaults.h"
 #include "StatusText.h"
 #include <Windows.h>
@@ -58,7 +62,8 @@ class TabletReforgeController {
         }
         return "unjudged";
     }
-    enum class Phase { Idle, InitialScan, Transfer, WaitTransfer, Forge, WaitForge, WaitResult };
+    enum class Phase { Idle, InitialScan, Transfer, WaitTransfer, Forge, WaitForge, WaitResult,
+        RelicStart, RelicHover, RelicCheck, RelicCopy, RelicClick, RelicAccept };   // a relic run only
     enum class StashStage { Idle, PendingStart, NavigateTab, NavigateCategory, NavigatePage, AwaitPage,
         ReadPage, WaitPull, CheckTabletTooltip, WaitTabletClipboard, Deposit, WaitDeposit, Finished,
         CloseStashForBench, WaitStashClosed, FindBench, WaitBenchOpen, ForgePass,
@@ -67,12 +72,14 @@ class TabletReforgeController {
     uint64_t identityCacheArea_ = ~0ull, identityCacheStamp_ = 0;
     std::map<uintptr_t, ReforgeItem> identityCache_;
     std::map<uintptr_t, ParsedTablet> parsedCache_;
+    std::map<uintptr_t, RelicReading> relicCache_;   // the bag's relics, in a relic run
     // What one read of an item's mods gives the cycle, kept per item (ItemReadCache): the bag and the stash
     // pages are read every scan, their mods once per item.
     struct ModsReading {
         int rarity = 0, level = 0;
         bool identified = false, corrupted = false, sanctifiedMarker = false;
         ParsedTablet parsed;
+        RelicReading relic;
         std::string signature;
     };
     ItemReadCache<ModsReading> modsCache_;
@@ -87,6 +94,21 @@ class TabletReforgeController {
     // The tablets this cycle never uses as an input: found Sanctified (any source) and its results.
     CycleExclusions exclusions_;
     bool pending_ = false;
+    // What the running cycle reforges (after it ended: the last one).
+    CycleKind cycleKind_ = CycleKind::Tablets;
+    // A relic run: the player's choice, the trios done, when the step at the bench began, the scan stamps of the
+    // bench's inventories at that moment (only a newer reading counts), and whether the Reforge button was off
+    // with the bench empty (RelicReforge.h DecideTrioStart).
+    RelicRules relicRules_;
+    int relicTrios_ = 0;
+    Clock::time_point relicStepAt_{}, benchWalkAt_{};
+    uint64_t benchInputMark_ = 0, benchOutputMark_ = 0;
+    bool benchOffWhenEmpty_ = false;
+    // The click in flight presses Reforge for relics: its button goes down only while the game's is still on.
+    bool pressNeedsButtonOn_ = false;
+    // The tooltip of the item under the cursor is looked at this long after the cursor reached it, and the last
+    // one's is gone this long after its item left the bag.
+    static constexpr int kRelicTooltipMs = 96, kRelicNextHoverMs = 60;
     uint64_t area_ = 0, stamp_ = 0;
     HWND window_ = nullptr;
     LONG width_ = 0, height_ = 0;
@@ -399,6 +421,7 @@ class TabletReforgeController {
         };
         for (int id = TabletReforgeGuards::kForeignScanFirstId; id <= TabletReforgeGuards::kForeignScanLastId; ++id) add(id);
         add(TabletReforgeGuards::kRitualShopInventoryId);
+        if (RelicCycle()) { add(kBenchInputInventoryId); add(kBenchOutputInventoryId); }
         if (stashInventoryId_ > 0) add(stashInventoryId_);
         const bool newer = TabletReforgeGuards::AnyScanAtOrAfter(stamps, stamp);
         if (newer) overtakenBagStamp_ = stamp;
@@ -844,22 +867,29 @@ class TabletReforgeController {
         reading.corrupted = mods.IsCorrupted;
         reading.sanctifiedMarker = HasSanctifiedMarker(mods);
         reading.parsed = ParseTabletMods(path, base, mods);   // an implausible explicit mod count: mods unknown
+        reading.relic = ReadRelic(mods);
         reading.signature = ModsSignature(mods);
         return reading;
     }
-    // The item as the cycle compares it. A tablet's rarity, level, identification, corruption, Sanctified
+    bool RelicCycle() const { return cycleKind_ == CycleKind::BagRelics; }
+    // The items this cycle reforges, whose mods it therefore reads.
+    bool ReadsMods(const std::string& path, const std::string& base) const {
+        return RelicCycle() ? LooksLikeRelic(path) : LooksLikeTablet(path, base);
+    }
+    // The item as the cycle compares it. A tablet's (in a relic run: a relic's) rarity, level, identification, corruption, Sanctified
     // marker and mods come from its mods read (some POEFixer hosts leave the snapshot's fields unset), once
     // per item and inventory (`where`: kBagInventoryId or a stash page's id). fresh: read again now (the item
-    // the next click acts on, a reforge result). A non-tablet keeps the snapshot's fields.
+    // the next click acts on, a reforge result). Any other item keeps the snapshot's fields.
     ReforgeItem Identity(const PluginSDK::Context* c, int where, const PluginSDK::InventoryItem& i,
-                         ParsedTablet* parsed = nullptr, bool* modsReady = nullptr, bool fresh = false) {
+                         ParsedTablet* parsed = nullptr, bool* modsReady = nullptr, bool fresh = false,
+                         RelicReading* relic = nullptr) {
         if (modsReady) *modsReady = false;
         ReforgeItem result{i.Address, i.Path, i.BaseTypeName, i.Rarity, i.ItemLevel, i.SlotX, i.SlotY,
             i.IsIdentified, i.IsCorrupted};
         result.stack = i.StackCount;
         result.sanctified = ContainsSanctifiedText(i.Path) || ContainsSanctifiedText(i.BaseTypeName);
         if (!c || !i.Address) return result;
-        if (!LooksLikeTablet(i.Path, i.BaseTypeName)) {
+        if (!ReadsMods(i.Path, i.BaseTypeName)) {
             if (parsed) *parsed = ParseTypeOnly(i.Path, i.BaseTypeName);
             return result;
         }
@@ -877,6 +907,7 @@ class TabletReforgeController {
             result.modsKnown = true;
             result.mods = mods->signature;
             if (parsed) *parsed = mods->parsed;
+            if (relic) *relic = mods->relic;
         } else if (parsed) {
             *parsed = ParseTypeOnly(i.Path, i.BaseTypeName);
         }
@@ -887,18 +918,21 @@ class TabletReforgeController {
         if (identityCacheArea_ != area || identityCacheStamp_ != stamp) {
             auto previous = std::move(identityCache_);
             auto previousParsed = std::move(parsedCache_);
+            auto previousRelics = std::move(relicCache_);
             if (identityCacheArea_ != area) {
-                previous.clear(); previousParsed.clear(); modsCache_.Clear(); bagDeparted_.clear();
+                previous.clear(); previousParsed.clear(); previousRelics.clear(); modsCache_.Clear(); bagDeparted_.clear();
             }
             identityCache_.clear();
             parsedCache_.clear();
+            relicCache_.clear();
             identityReadMisses_ = identityCarried_ = 0;
             for (const auto& item : inv.Items) {
                 if (item.Address) {
                     ParsedTablet parsed;
+                    RelicReading relic;
                     bool modsReady = false;
-                    auto identity = Identity(c, kBagInventoryId, item, &parsed, &modsReady);
-                    if (!modsReady && LooksLikeTablet(item.Path, item.BaseTypeName)) {
+                    auto identity = Identity(c, kBagInventoryId, item, &parsed, &modsReady, false, &relic);
+                    if (!modsReady && ReadsMods(item.Path, item.BaseTypeName)) {
                         ++identityReadMisses_;
                         const auto known = previous.find(item.Address);
                         // Carry only an item of the immediately preceding scan of this area with the same
@@ -911,11 +945,14 @@ class TabletReforgeController {
                             identity.x = item.SlotX; identity.y = item.SlotY;
                             const auto knownParsed = previousParsed.find(item.Address);
                             if (knownParsed != previousParsed.end()) parsed = knownParsed->second;
+                            const auto knownRelic = previousRelics.find(item.Address);
+                            if (knownRelic != previousRelics.end()) relic = knownRelic->second;
                             ++identityCarried_;
                         }
                     }
                     identityCache_.emplace(item.Address, std::move(identity));
                     parsedCache_.emplace(item.Address, std::move(parsed));
+                    if (RelicCycle()) relicCache_.emplace(item.Address, std::move(relic));
                 }
             }
             identityCacheArea_ = area;
@@ -1099,8 +1136,9 @@ class TabletReforgeController {
         DWORD foregroundPid = 0;
         if (foreground) ::GetWindowThreadProcessId(foreground, &foregroundPid);
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - debugStarted_).count();
+        const auto englishText = [this](const char* key) { return Msg::EnglishText(TextKey(key)); };
         debugLog_ << "\n--- sample +" << elapsed << " ms ---\n"
-            << "status=[" << Msg::Render(status_, Msg::EnglishText) << "] phase=" << static_cast<int>(phase_)
+            << "status=[" << Msg::Render(status_, englishText) << "] phase=" << static_cast<int>(phase_)
             << " stash_stage=" << static_cast<int>(stashStage_)
             << " stash_cycle=" << stashCycle_ << " pending=" << pending_
             << " stash_category=" << (stashCategory_ < stashCategories_.size() ? stashCategories_[stashCategory_] : "done")
@@ -1124,6 +1162,7 @@ class TabletReforgeController {
             << " size=" << player.Value.TotalBoxesX << "x" << player.Value.TotalBoxesY
             << " items=" << player.Value.Items.size()
             << " has_free_cell=" << (player.Ready && FirstFreeInventoryCell(player.Value).has_value()) << "\n";
+        if (RelicCycle()) WriteRelicSample(c);
         const auto cursor = c->Inventory.ReadSnapshot(TabletReforgeGuards::kCursorInventoryId);
         debugLog_ << "cursor_inventory_snapshot ready=" << cursor.Ready << " stamp=" << cursor.ScanStamp
             << " items=" << cursor.Value.Items.size() << "\n";
@@ -1890,10 +1929,17 @@ class TabletReforgeController {
         }
         return walks;
     }
-    // What the tooltip judge keeps apart from the tooltip: the Tablet stash's page area, grid and controls.
+    // The window the tooltip judge keeps apart is known.
+    bool TooltipSceneKnown() const { return RelicCycle() ? targets_.has_value() : stashTargets_.has_value(); }
+    // What the tooltip judge keeps apart from the tooltip: the Tablet stash's page area, grid and controls; in a
+    // relic run the bench's window (by its element alone: a relic's tooltip may lie over it).
     TooltipScene TooltipSceneNow(const PluginSDK::Context* c) const {
         TooltipScene scene;
         scene.gameUiRoot = c->Ui.GetGameUiRoot();
+        if (RelicCycle()) {
+            if (targets_) scene.stashGrid.address = targets_->panel.address;
+            return scene;
+        }
         if (!stashTargets_) return scene;
         scene.stashPanel = stashTargets_->panel;
         scene.stashGrid = stashTargets_->grid;
@@ -1925,10 +1971,10 @@ class TabletReforgeController {
         const auto expectedBase = GameText::Normalize(item.baseType);
         POINT cursor{};
         RECT client{};
-        if (expectedBase.empty() || !window_ || !stashTargets_ || !::GetCursorPos(&cursor) ||
+        if (expectedBase.empty() || !window_ || !TooltipSceneKnown() || !::GetCursorPos(&cursor) ||
             !::ScreenToClient(window_, &cursor) || !::GetClientRect(window_, &client)) {
             lastTooltipScanSummary_ = expectedBase.empty() ? "invalid_item_base" :
-                (!stashTargets_ ? "stash_unknown" : "cursor_unavailable");
+                (!TooltipSceneKnown() ? "window_unknown" : "cursor_unavailable");
             tooltipJudge_.DropBaseline();   // the look before the hover served this hover only
             return {};
         }
@@ -1973,6 +2019,111 @@ class TabletReforgeController {
             debugLog_.flush();
         }
         return TooltipLook{verdict.sanctified, verdict.confirmDue};
+    }
+    // The Sanctified check of the item under the cursor (stashPendingItem_), one step per call: its tooltip, else
+    // its copied text. Pending: a later tick goes on (the status says what it waits for). Copying: the Ctrl+C was
+    // sent, ReadCopiedItem decides. Moved: the cursor left the item. Stopped: the cycle ended with its reason.
+    // `since`: when the item was hovered.
+    enum class HoverVerdict { Pending, Copying, Moved, Stopped, NotSanctified, Sanctified };
+    HoverVerdict LookAtHoveredItem(const PluginSDK::Context* c, Clock::time_point now, Clock::time_point since) {
+        std::optional<bool> sanctified;
+        if (tooltipConfirmDue_) {
+            // "Not Sanctified" from the first look counts only when a second one agrees.
+            if (now < tooltipConfirmAt_) return HoverVerdict::Pending;
+            tooltipConfirmDue_ = false;
+            sanctified = ReadHoveredTabletSanctified(c, *stashPendingItem_, true).sanctified;
+            tooltipAbsent_ = !sanctified.has_value();
+        } else if (!tooltipAbsent_) {
+            // Once its tooltip was not found, the copied text decides: the UI is not walked again.
+            const auto look = ReadHoveredTabletSanctified(c, *stashPendingItem_, false);
+            if (look.confirmDue) {
+                tooltipConfirmDue_ = true;
+                tooltipConfirmAt_ = now + std::chrono::milliseconds(kConfirmLookMs);
+                return HoverVerdict::Pending;
+            }
+            sanctified = look.sanctified;
+            tooltipAbsent_ = !sanctified.has_value();
+        }
+        if (sanctified) return *sanctified ? HoverVerdict::Sanctified : HoverVerdict::NotSanctified;
+        switch (BeginClipboardTabletRead(c)) {
+            case ClipboardStart::Moved:
+                return HoverVerdict::Moved;
+            case ClipboardStart::Refused:
+                // The clipboard holds something that cannot be put back safely: no Ctrl+C is sent.
+                Stop(Msg::TrF("stop_inspection", { { "reason", clipboardReadFailure_ } }));
+                return HoverVerdict::Stopped;
+            case ClipboardStart::Retry:
+                RequestScan(c, 1);
+                if (stashInventoryId_ > 0) RequestScan(c, stashInventoryId_);
+                if (now - since < std::chrono::seconds(3)) {
+                    status_ = Msg::TrF("status_wait_inspect", { { "reason", clipboardReadFailure_ } });
+                    return HoverVerdict::Pending;
+                }
+                Stop(Msg::TrF("stop_inspection", { { "reason", clipboardReadFailure_ } }));
+                return HoverVerdict::Stopped;
+            case ClipboardStart::Started:
+                break;
+        }
+        status_ = Msg::TrF("status_checking_text");
+        return HoverVerdict::Copying;
+    }
+    // After the Ctrl+C: whether the game's copy of the hovered item (stashPendingItem_) says Sanctified. The
+    // user's clipboard is put back. Never Copying.
+    HoverVerdict ReadCopiedItem(Clock::time_point now) {
+        // A stop before the text is judged settles by what the clipboard holds (SettleClipboardSnapshot), so its
+        // sequence is never recorded here: it may be another program's write.
+        if (::GetClipboardSequenceNumber() == clipboardSequenceBeforeCopy_) {
+            if (now < clipboardDeadline_) { status_ = Msg::TrF("status_wait_copy"); return HoverVerdict::Pending; }
+            Stop(Msg::TrF("stop_no_copy")); return HoverVerdict::Stopped;
+        }
+        std::wstring copiedText;
+        DWORD copiedSequence = 0;
+        auto writer = TabletReforgeGuards::ClipboardWriter::Unknown;
+        const auto read = ReadCopiedTabletText(copiedText, copiedSequence, writer);
+        if (read == CopyRead::TooLarge) {
+            // Never the game's copy of the item: the text stays and the snapshot is let go.
+            DropClipboardSnapshot();
+            Stop(Msg::TrF("stop_copy_foreign")); return HoverVerdict::Stopped;
+        }
+        if (read != CopyRead::Text) {
+            if (now < clipboardDeadline_) { status_ = Msg::TrF("status_reading_copy"); return HoverVerdict::Pending; }
+            Stop(Msg::TrF("stop_read_copy")); return HoverVerdict::Stopped;
+        }
+        // The copied text is in the client's language: Unicode-normalize both sides.
+        const auto copiedUtf8 = GameText::WideToUtf8(copiedText);
+        const auto normalizedText = GameText::Normalize(copiedUtf8);
+        const auto expectedBase = GameText::Normalize(stashPendingItem_->baseType);
+        const bool baseMatches = !expectedBase.empty() &&
+            normalizedText.find(expectedBase) != std::string::npos;
+        const bool isSanctified = GameText::HasSanctifiedMarkerNormalized(normalizedText);
+        const bool itemShape = TabletReforgeGuards::LooksLikeGameItemText(copiedUtf8);
+        // A busy clipboard keeps the snapshot and Tick tries again.
+        const auto action = TabletReforgeGuards::AfterCopiedTextRead(writer, itemShape, baseMatches);
+        if (action == TabletReforgeGuards::ClipboardAction::Restore) {
+            switch (RestoreClipboardSnapshot(copiedSequence)) {
+                case TabletReforgeGuards::ClipboardRestore::Busy: ScheduleClipboardRestore(copiedSequence); break;
+                case TabletReforgeGuards::ClipboardRestore::Failed:
+                    Stop(Msg::TrF("stop_clipboard_restore")); return HoverVerdict::Stopped;
+                case TabletReforgeGuards::ClipboardRestore::Restored:
+                case TabletReforgeGuards::ClipboardRestore::LeftAlone: break;
+            }
+        } else {
+            DropClipboardSnapshot();
+        }
+        // The text is the hovered item's only while the cursor stayed on it.
+        if (!CursorAtHover()) return HoverVerdict::Moved;
+        switch (TabletReforgeGuards::JudgeCopiedText(TabletReforgeGuards::IsGameItemCopy(writer, itemShape),
+                    baseMatches, GameText::CopiedTextHasRarityLine(copiedUtf8, stashPendingItem_->rarity), isSanctified)) {
+            case TabletReforgeGuards::CopiedTextVerdict::Foreign:
+                Stop(Msg::TrF("stop_copy_foreign")); return HoverVerdict::Stopped;
+            case TabletReforgeGuards::CopiedTextVerdict::Mismatch:
+                Stop(Msg::TrF("stop_copy_mismatch")); return HoverVerdict::Stopped;
+            case TabletReforgeGuards::CopiedTextVerdict::Sanctified:
+                return HoverVerdict::Sanctified;
+            case TabletReforgeGuards::CopiedTextVerdict::NotSanctified:
+                break;
+        }
+        return HoverVerdict::NotSanctified;
     }
     struct LiveUi {
         const PluginSDK::Context* c;
@@ -2056,6 +2207,7 @@ class TabletReforgeController {
         if (::SendInput(1, &input, sizeof(INPUT)) != 1) return false;
         ResetCursorProof();   // a proof of the cursor begins after this click
         inputLiveTargets_.clear();   // the caller names them right after (ClickStashControl)
+        pressNeedsButtonOn_ = false;   // likewise (PressReforge)
         inputScreen_ = screen;
         pausedClick_ = TabletReforgeGuards::PausedClick::None;
         queuedCtrl_ = ctrl; ownedCtrl_ = ownedButton_ = false;
@@ -2076,7 +2228,7 @@ class TabletReforgeController {
         }
         if (count) ::SendInput(count, release, sizeof(INPUT));
         ownedCtrl_ = ownedButton_ = queuedCtrl_ = false; inputPhase_ = InputPhase::Idle;
-        inputLiveTargets_.clear();
+        inputLiveTargets_.clear(); pressNeedsButtonOn_ = false;
     }
     // Click() on the stash that goes down only while every control in `live` is still the live, visible one.
     bool ClickStashControl(const PluginSDK::Context* c, POINT point, bool ctrl, std::vector<BenchNode> live,
@@ -2110,6 +2262,9 @@ class TabletReforgeController {
         if (inputPhase_ == InputPhase::Hover || inputPhase_ == InputPhase::ModifierDown) {
             // Read before the cursor and key checks below, which stay the last readings before the press.
             if (!inputLiveTargets_.empty() && !InputTargetsLive(c)) { AbortStashUiClick(now); return true; }
+            if (pressNeedsButtonOn_ && ReforgeButton(c, now) != ButtonState::On) {
+                Stop(Msg::TrF("stop_relic_refused")); return true;
+            }
             // A player who took the mouse must not get a click elsewhere.
             POINT cursor{};
             if (!::GetCursorPos(&cursor) ||
@@ -2225,6 +2380,13 @@ class TabletReforgeController {
         RestartStashNavigation(now);
         status_ = Msg::TrF("status_hover_again");
     }
+    // The checked stash tablet is Sanctified: it stays there for the whole cycle, and the page's next one is read.
+    void LeaveSanctifiedTablet(Clock::time_point now) {
+        exclusions_.AddSanctified(*stashPendingItem_);
+        stashSkippedAddresses_.insert(stashPendingItem_->address);
+        stashPendingItem_.reset(); stashStage_ = StashStage::ReadPage; stashActionAt_ = now;
+        status_ = Msg::TrF("status_sanctified_left");
+    }
     // The bound page as it reads now: its own inventory only, judged by pageSight_, never by its cells alone.
     TabletStashPageMatch ReadBoundPage(const PluginSDK::Context* c, const std::string& category) {
         if (stashInventoryId_ <= 0 || !stashTargets_) return {};
@@ -2280,6 +2442,317 @@ class TabletReforgeController {
             stashStage_ = StashStage::CloseBenchForStash;
         }
     }
+    // The bench is open with its controls found: Tick runs the pass (pending_).
+    void EnterBenchPass(const PluginSDK::Context* c) {
+        stashInputMode_ = false; stashStage_ = StashStage::ForgePass;
+        pending_ = true; area_ = c->Game.GetAreaChangeCounter();
+        window_ = c->Game.GetGameWindow(); status_ = Msg::TrF("status_bench_opened");
+    }
+
+    // ---- the relic run (RelicReforge.h) ----
+    // The bag's relics that may be used now.
+    std::vector<ReforgeItem> UsableRelics(const std::map<uintptr_t, ReforgeItem>& bag) const {
+        std::vector<ReforgeItem> usable;
+        for (const auto& [address, item] : bag) {
+            const auto reading = relicCache_.find(address);
+            if (JudgeRelic(item, reading == relicCache_.end() ? nullptr : &reading->second, relicRules_, exclusions_) ==
+                RelicUse::Use) usable.push_back(item);
+        }
+        return usable;
+    }
+    // The end of a run without a trio: how many relics were usable and why the others were kept.
+    Msg::Line NoRelicTrio(const std::map<uintptr_t, ReforgeItem>& bag) const {
+        RelicTally tally;
+        for (const auto& [address, item] : bag) {
+            const auto reading = relicCache_.find(address);
+            tally.Count(JudgeRelic(item, reading == relicCache_.end() ? nullptr : &reading->second, relicRules_, exclusions_));
+        }
+        return Msg::TrF("status_relic_no_trio", { { "usable", std::to_string(tally.usable) },
+            { "filtered", std::to_string(tally.filtered) }, { "unidentified", std::to_string(tally.unidentified) },
+            { "unknown", std::to_string(tally.unknownMod) }, { "unreadable", std::to_string(tally.unreadable) },
+            { "other", std::to_string(tally.other) } });
+    }
+    // The first step: nothing is opened for a bag without a trio. The bench may be open already; else it is found
+    // and clicked as in the tablet cycle (an open stash is closed first).
+    void StartRelics(const PluginSDK::Context* c, const std::filesystem::path& directory, Clock::time_point now) {
+        const auto snapshot = ReadBag(c);
+        if (!snapshot.Supported) { Stop(Msg::TrF("stop_no_snapshots")); return; }
+        if (!snapshot.Ready) { RequestScan(c, 1); return; }
+        if (snapshot.AreaChangeCounter != area_) { Stop(Msg::TrF("stop_area_before_cycle")); return; }
+        const auto& bag = Bag(c, snapshot.Value, snapshot.AreaChangeCounter, snapshot.ScanStamp);
+        // A mods read the host refused is tried again for a moment; after that such a relic is only left out.
+        const bool unread = std::any_of(bag.begin(), bag.end(), [](const auto& entry) {
+            return LooksLikeRelic(entry.second.path) && !entry.second.modsKnown;
+        });
+        if (unread && now - stashActionAt_ < std::chrono::milliseconds(1500)) { RequestScan(c, 1); return; }
+        if (PlanRelics(UsableRelics(bag)).empty()) { Stop(NoRelicTrio(bag)); return; }
+        // The look walks the UI: not on every frame.
+        if (benchSearchAt_ != Clock::time_point{} && now - benchSearchAt_ < std::chrono::milliseconds(132)) return;
+        benchSearchAt_ = now;
+        if (AttachBench(c, directory, false)) {
+            if (Ready(c)) EnterBenchPass(c);
+            return;   // open, not ready on this frame: the step's clock bounds the wait
+        }
+        unknownBench_.Reset(); benchClicks_.Reset();
+        stashStage_ = benchWindowShown_ ? StashStage::WaitBenchOpen : StashStage::CloseStashForBench;
+        stashActionAt_ = now;
+    }
+    int PhaseDelayMs() const {
+        switch (phase_) {
+            case Phase::WaitForge: return kForgeResultReadyPauseMs;
+            case Phase::Transfer: case Phase::WaitTransfer: case Phase::RelicClick: return inputTransferDelayMs_;
+            case Phase::RelicHover: return (std::max)(inputTransferDelayMs_, kRelicNextHoverMs);
+            case Phase::RelicCheck: return kRelicTooltipMs;
+            case Phase::RelicStart: case Phase::RelicCopy: case Phase::RelicAccept: return 0;
+            default: return kActionDelayMs;
+        }
+    }
+    static uint64_t StampOf(const PluginSDK::InventorySnapshot& reading) { return reading.Ready ? reading.ScanStamp : 0; }
+    // A step that needs no newer bag reading than the one at hand (stamp_). It reads the bench anew.
+    void EnterRelicStep(const PluginSDK::Context* c, Phase step, Clock::time_point now) {
+        phase_ = step; stamp_ = 0;
+        actionAt_ = relicStepAt_ = now;
+        deadline_ = now + std::chrono::seconds(6);
+        benchInputMark_ = StampOf(c->Inventory.ReadSnapshot(kBenchInputInventoryId));
+        benchOutputMark_ = StampOf(c->Inventory.ReadSnapshot(kBenchOutputInventoryId));
+        transferMismatchAt_ = {}; transferMismatchStamp_ = 0; transferMismatchScans_ = 0;
+    }
+    // The next trio of the bag as it is now (the results are excluded), or the end of the run.
+    void NextRelicTrio(const PluginSDK::Context* c, const std::map<uintptr_t, ReforgeItem>& bag, Clock::time_point now) {
+        batches_ = PlanRelics(UsableRelics(bag));
+        batch_ = item_ = 0;
+        benchOffWhenEmpty_ = false;
+        if (batches_.empty()) {
+            Stop(relicTrios_ == 0 ? NoRelicTrio(bag)
+                                  : Msg::TrF("status_relic_finished", { { "count", std::to_string(relicTrios_) } }));
+            return;
+        }
+        EnterRelicStep(c, Phase::RelicStart, now);
+    }
+    // The Reforge button as the client switched it. The bench replaces its controls when items enter or leave it:
+    // a label that is not the live one any more is looked for again, and the state is Unknown until then.
+    ButtonState ReforgeButton(const PluginSDK::Context* c, Clock::time_point now) {
+        if (!targets_) return ButtonState::Unknown;
+        const auto label = c->Ui.Read(targets_->button.address);
+        if (targets_->buttonElement == 0 || !label.Valid || label.ParentAddress != targets_->buttonElement ||
+            !LiveNode(c, targets_->button, c->Ui.GetGameUiRoot())) {
+            if (benchWalkAt_ == Clock::time_point{} || now - benchWalkAt_ >= std::chrono::milliseconds(120)) {
+                benchWalkAt_ = now;
+                std::vector<BenchNode> nodes;
+                int budget = 4000;
+                ReadUi(c, c->Ui.GetGameUiRoot(), budget, nodes);
+                auto found = budget > 0 ? DiscoverBench(nodes, static_cast<float>(width_), static_cast<float>(height_))
+                                        : std::nullopt;
+                if (found) targets_ = std::move(found);
+            }
+            return ButtonState::Unknown;
+        }
+        const auto button = c->Ui.Read(targets_->buttonElement);
+        return ReadButtonState(button.Valid, button.IsVisible, button.Flags);
+    }
+    // What a bench inventory holds by a reading newer than this step.
+    BenchContents BenchHolds(const PluginSDK::Context* c, int id, const ReforgeBatch* trio) {
+        RequestScan(c, id);
+        const bool input = id == kBenchInputInventoryId;
+        const auto reading = c->Inventory.ReadSnapshot(id);
+        const bool fresh = reading.Ready && reading.AreaChangeCounter == area_ &&
+            reading.ScanStamp != (input ? benchInputMark_ : benchOutputMark_);
+        const bool sized = reading.Value.TotalBoxesX == (input ? kBenchInputWidth : kBenchSlotWidth) &&
+            reading.Value.TotalBoxesY == (input ? kBenchInputHeight : kBenchSlotHeight);
+        std::vector<ReforgeItem> items;
+        if (fresh && sized)
+            for (const auto& item : reading.Value.Items) items.push_back(Identity(c, id, item, nullptr, nullptr, true));
+        return JudgeBenchContents(fresh, sized, items, trio);
+    }
+    // The planned relic of this step in the bag, read again now: exactly the planned one, still usable, and its
+    // centre. nullopt: this tick waits for a reading, or the run was stopped.
+    struct RelicAt { ReforgeItem item; int slotX = -1, slotY = -1; POINT point{}; };
+    std::optional<RelicAt> LocatePlannedRelic(const PluginSDK::Context* c, const PluginSDK::Inventory& inv,
+                                              const std::map<uintptr_t, ReforgeItem>& bag) {
+        const auto& target = batches_[batch_][item_];
+        const ReforgeItem* planned = FindPlannedTablet(bag, target);
+        const auto item = std::find_if(inv.Items.begin(), inv.Items.end(),
+            [&](const auto& i) { return planned && i.Address == planned->address; });
+        if (item == inv.Items.end()) { Stop(Msg::TrF("stop_tablet_missing")); return std::nullopt; }
+        // The rectangle comes from a reading that measured the grid, never a kept copy.
+        if (!bagSight_.measuredNow) { RequestScan(c, 1); return std::nullopt; }
+        RelicReading reading;
+        const auto current = Identity(c, kBagInventoryId, *item, nullptr, nullptr, true, &reading);
+        if (!current.modsKnown) { RequestScan(c, 1); return std::nullopt; }
+        if (!SameIdentity(current, target) || JudgeRelic(current, &reading, relicRules_, exclusions_) != RelicUse::Use) {
+            Stop(Msg::TrF("stop_tablet_changed")); return std::nullopt;
+        }
+        const auto rect = ResolveItemRect(inv, *item, HasItemRects(inv), true,
+            static_cast<float>(width_), static_cast<float>(height_));
+        if (!rect) { Stop(Msg::TrF("stop_input_not_sent")); return std::nullopt; }
+        return RelicAt{current, item->SlotX, item->SlotY,
+            {static_cast<LONG>(rect->x + rect->w / 2), static_cast<LONG>(rect->y + rect->h / 2)}};
+    }
+    // The relic under the cursor was judged by its tooltip or its copied text.
+    void RelicVerdict(const PluginSDK::Context* c, HoverVerdict verdict, const std::map<uintptr_t, ReforgeItem>& bag,
+                      uint64_t bagStamp, Clock::time_point now) {
+        switch (verdict) {
+            case HoverVerdict::Pending: case HoverVerdict::Stopped:
+                return;   // deadline_ bounds the wait
+            case HoverVerdict::Moved:
+                Stop(Msg::TrF("stop_hover_moved"));
+                return;
+            case HoverVerdict::Copying:
+                phase_ = Phase::RelicCopy;
+                return;
+            case HoverVerdict::Sanctified:
+                exclusions_.AddSanctified(*stashPendingItem_);
+                stashPendingItem_.reset();
+                // With relics already in the bench the trio cannot be changed any more.
+                if (item_ == 0) NextRelicTrio(c, bag, now);
+                else Stop(Msg::TrF("stop_relic_sanctified"));
+                return;
+            case HoverVerdict::NotSanctified:
+                EnterRelicStep(c, Phase::RelicClick, now);
+                stamp_ = bagStamp;   // the click waits for a bag reading taken after this verdict
+                RequestScan(c, 1);
+                return;
+        }
+    }
+    // The steps of a trio before and after its three transfers (WaitTransfer, WaitForge and WaitResult are the
+    // tablets'). True: this tick is done. The caller has checked the focus, the bench's window, the area, the bag's
+    // grid and the deadline.
+    bool TickRelics(const PluginSDK::Context* c, const PluginSDK::InventorySnapshot& snapshot,
+                    const std::map<uintptr_t, ReforgeItem>& bag, Clock::time_point now) {
+        const auto waited = MsBetween(relicStepAt_, now);
+        switch (phase_) {
+            case Phase::InitialScan:
+                expected_ = bag;
+                NextRelicTrio(c, bag, now);
+                return true;
+            case Phase::RelicStart: {
+                if (!SameBagContents(bag, expected_)) { Stop(Msg::TrF("stop_changed_outside")); return true; }
+                // An item held on the cursor would be swapped by the Ctrl-click.
+                if (TabletReforgeGuards::RunPendingCursorProof(proveCursorBeforeClick_, false, true)) {
+                    if (!CursorProvenEmpty(c)) return true;   // waiting (or stopped)
+                    proveCursorBeforeClick_ = false;
+                    EnterRelicStep(c, Phase::RelicStart, now);   // the bench's own wait begins here
+                    return true;
+                }
+                status_ = Msg::TrF("status_relic_bench_check");
+                const auto button = ReforgeButton(c, now);
+                const auto input = BenchHolds(c, kBenchInputInventoryId, nullptr);
+                const auto output = BenchHolds(c, kBenchOutputInventoryId, nullptr);
+                switch (DecideTrioStart(button, input, output, waited)) {
+                    case TrioStart::Wait: return true;
+                    case TrioStart::Occupied: Stop(Msg::TrF("stop_relic_bench_occupied")); return true;
+                    case TrioStart::ButtonUnknown: Stop(Msg::TrF("stop_relic_button_unknown")); return true;
+                    case TrioStart::Go: break;
+                }
+                benchOffWhenEmpty_ = true;
+                EnterRelicStep(c, Phase::RelicHover, now);
+                return true;
+            }
+            case Phase::RelicHover: {
+                if (!SameBagContents(bag, expected_)) { Stop(Msg::TrF("stop_changed_outside")); return true; }
+                auto relic = LocatePlannedRelic(c, snapshot.Value, bag);
+                if (!relic) return true;
+                TakeTooltipBaseline(c, relic->item.baseType);
+                if (!MoveCursor(c, relic->point)) {
+                    tooltipJudge_.DropBaseline();
+                    Stop(Msg::TrF("stop_input_not_sent"));
+                    return true;
+                }
+                hoverSlotX_ = relic->slotX; hoverSlotY_ = relic->slotY;
+                hoverPaused_ = false; tooltipAbsent_ = false; tooltipConfirmDue_ = false;
+                stashPendingItem_ = std::move(relic->item);
+                EnterRelicStep(c, Phase::RelicCheck, now);
+                status_ = Msg::TrF("status_checking_tablet");
+                return true;
+            }
+            case Phase::RelicCheck: case Phase::RelicCopy:
+                if (!stashPendingItem_ || !SameBagContents(bag, expected_)) {
+                    Stop(Msg::TrF("stop_properties_changed")); return true;
+                }
+                if (!CursorAtHover()) { Stop(Msg::TrF("stop_hover_moved")); return true; }
+                RelicVerdict(c, phase_ == Phase::RelicCopy ? ReadCopiedItem(now) : LookAtHoveredItem(c, now, relicStepAt_),
+                             bag, snapshot.ScanStamp, now);
+                return true;
+            case Phase::RelicClick: {
+                if (!stashPendingItem_ || !SameBagContents(bag, expected_)) {
+                    Stop(Msg::TrF("stop_properties_changed")); return true;
+                }
+                if (!CursorAtHover()) { Stop(Msg::TrF("stop_hover_moved")); return true; }
+                const auto relic = LocatePlannedRelic(c, snapshot.Value, bag);
+                if (!relic) return true;
+                // Still the checked relic, in the cell the cursor is on.
+                if (!SameIdentity(relic->item, *stashPendingItem_) || relic->slotX != hoverSlotX_ || relic->slotY != hoverSlotY_) {
+                    Stop(Msg::TrF("stop_tablet_changed")); return true;
+                }
+                if (!Click(c, relic->point, true, inputPulseMs_, kStashTabletHoverMs)) {
+                    Stop(Msg::TrF("stop_input_not_sent")); return true;
+                }
+                stashPendingItem_.reset();
+                status_ = Msg::TrF("status_reforging_batch", { { "batch", std::to_string(relicTrios_ + 1) },
+                    { "total", std::to_string(relicTrios_ + batches_.size()) } });
+                Wait(c, Phase::WaitTransfer, snapshot.ScanStamp);
+                return true;
+            }
+            case Phase::RelicAccept: {
+                if (!SameBagContents(bag, expected_)) { Stop(Msg::TrF("stop_before_reforge")); return true; }
+                status_ = Msg::TrF("status_relic_wait_accept");
+                const auto button = ReforgeButton(c, now);
+                switch (DecidePress(benchOffWhenEmpty_, button, BenchHolds(c, kBenchInputInventoryId, &batches_[batch_]), waited)) {
+                    case PressDecision::Wait: return true;
+                    case PressDecision::Refused: Stop(Msg::TrF("stop_relic_refused")); return true;
+                    case PressDecision::WrongContents: Stop(Msg::TrF("stop_relic_wrong_contents")); return true;
+                    case PressDecision::ButtonUnknown: Stop(Msg::TrF("stop_relic_button_unknown")); return true;
+                    case PressDecision::Press: break;
+                }
+                // The result is as large as one of the three relics.
+                const auto& base = kRelicBases[static_cast<size_t>(RelicBaseIndex(batches_[batch_][0].path))];
+                std::vector<BagRect> taken;
+                for (const auto& item : snapshot.Value.Items) taken.push_back({item.SlotX, item.SlotY, item.Width, item.Height});
+                if (!BagHasRoom(snapshot.Value.TotalBoxesX, snapshot.Value.TotalBoxesY, taken, base.width, base.height)) {
+                    Stop(Msg::TrF("stop_relic_no_room")); return true;
+                }
+                const auto& label = targets_->button;
+                if (!Click(c, {static_cast<LONG>(label.CenterX()), static_cast<LONG>(label.CenterY())}, false)) {
+                    Stop(Msg::TrF("stop_before_reforge")); return true;
+                }
+                pressNeedsButtonOn_ = true;
+                Wait(c, Phase::WaitForge, snapshot.ScanStamp);
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+    // The recording of a relic run: the button's raw flags, the two bench inventories, and how each relic of the
+    // bag reads.
+    void WriteRelicSample(const PluginSDK::Context* c) {
+        const auto element = targets_ ? targets_->buttonElement : 0;
+        const auto button = element ? c->Ui.Read(element) : PluginSDK::UiElement{};
+        debugLog_ << "relic_bench button=" << element << " valid=" << button.Valid << " visible=" << button.IsVisible
+            << " flags=0x" << std::hex << button.Flags << std::dec
+            << " state=" << static_cast<int>(ReadButtonState(button.Valid, button.IsVisible, button.Flags))
+            << " off_when_empty=" << benchOffWhenEmpty_ << " trios_done=" << relicTrios_ << " item=" << item_ << "\n";
+        for (const int id : {kBenchInputInventoryId, kBenchOutputInventoryId}) {
+            const auto reading = c->Inventory.ReadSnapshot(id);
+            debugLog_ << "relic_bench inventory=" << id << " ready=" << reading.Ready << " stamp=" << reading.ScanStamp
+                << " size=" << reading.Value.TotalBoxesX << "x" << reading.Value.TotalBoxesY << " items=";
+            for (const auto& item : reading.Value.Items)
+                debugLog_ << "[" << item.SlotX << "," << item.SlotY << " " << item.Path << "]";
+            debugLog_ << "\n";
+        }
+        for (const auto& [address, item] : identityCache_) {
+            if (!LooksLikeRelic(item.path)) continue;
+            const auto reading = relicCache_.find(address);
+            const auto* relic = reading == relicCache_.end() ? nullptr : &reading->second;
+            debugLog_ << "  relic slot=" << item.x << "," << item.y << " use="
+                << static_cast<int>(JudgeRelic(item, relic, relicRules_, exclusions_)) << " rarity=" << item.rarity
+                << " identified=" << item.identified << " corrupted=" << item.corrupted
+                << " mirrored=" << (relic && relic->mirrored) << " mods_known=" << item.modsKnown << " path=[" << item.path << "]";
+            if (relic) for (const auto& id : relic->affixes) debugLog_ << " mod=" << id;
+            debugLog_ << "\n";
+        }
+    }
+
     bool CycleHasBatch(const PluginSDK::Context* c, const PluginSDK::InventorySnapshot& snapshot) {
         if (!snapshot.Ready) return false;
         const auto& bag = Bag(c, snapshot.Value, snapshot.AreaChangeCounter, snapshot.ScanStamp);
@@ -2646,9 +3119,7 @@ class TabletReforgeController {
                 }
                 return;
             }
-            stashInputMode_ = false; stashStage_ = StashStage::ForgePass;
-            pending_ = true; area_ = c->Game.GetAreaChangeCounter();
-            window_ = c->Game.GetGameWindow(); status_ = Msg::TrF("status_bench_opened");
+            EnterBenchPass(c);
             return;
         }
         if (stashStage_ == StashStage::CloseBenchForStash) {
@@ -2737,6 +3208,7 @@ class TabletReforgeController {
                 ? Msg::TrF("status_stash_reopened")
                 : Msg::TrF("status_tablet_tab_selected"); return;
         }
+        if (stashStage_ == StashStage::PendingStart && RelicCycle()) { StartRelics(c, directory, now); return; }
         if (stashStage_ == StashStage::PendingStart) {
             if (c->Game.IsHostAutomationActive()) { Stop(Msg::TrF("stop_other_automation")); return; }
             // The bag must be readable before anything is clicked.
@@ -3085,65 +3557,14 @@ class TabletReforgeController {
             // The game lost the focus since the Ctrl+C: the text may be another window's (the keys reached
             // it, or the player copied there) and never decides.
             if (hoverPaused_) { HoverLost(now); return; }
-            // A stop before the text is judged settles by what the clipboard holds (SettleClipboardSnapshot),
-            // so its sequence is never recorded here: it may be another program's write.
-            const DWORD sequenceNow = ::GetClipboardSequenceNumber();
             if (!stashPendingItem_ || !SameBagContents(bag, stashExpectedBag_)) {
                 Stop(Msg::TrF("stop_copy_changed")); return;
             }
-            if (sequenceNow == clipboardSequenceBeforeCopy_) {
-                if (now < clipboardDeadline_) { status_ = Msg::TrF("status_wait_copy"); return; }
-                Stop(Msg::TrF("stop_no_copy")); return;
-            }
-            std::wstring copiedText;
-            DWORD copiedSequence = 0;
-            auto writer = TabletReforgeGuards::ClipboardWriter::Unknown;
-            const auto read = ReadCopiedTabletText(copiedText, copiedSequence, writer);
-            if (read == CopyRead::TooLarge) {
-                // Never the game's copy of the tablet: the text stays and the snapshot is let go.
-                DropClipboardSnapshot();
-                Stop(Msg::TrF("stop_copy_foreign")); return;
-            }
-            if (read != CopyRead::Text) {
-                if (now < clipboardDeadline_) { status_ = Msg::TrF("status_reading_copy"); return; }
-                Stop(Msg::TrF("stop_read_copy")); return;
-            }
-            // The copied text is in the client's language: Unicode-normalize both sides.
-            const auto copiedUtf8 = GameText::WideToUtf8(copiedText);
-            const auto normalizedText = GameText::Normalize(copiedUtf8);
-            const auto expectedBase = GameText::Normalize(stashPendingItem_->baseType);
-            const bool baseMatches = !expectedBase.empty() &&
-                normalizedText.find(expectedBase) != std::string::npos;
-            const bool isSanctified = GameText::HasSanctifiedMarkerNormalized(normalizedText);
-            const bool itemShape = TabletReforgeGuards::LooksLikeGameItemText(copiedUtf8);
-            // A busy clipboard keeps the snapshot and Tick tries again.
-            const auto action = TabletReforgeGuards::AfterCopiedTextRead(writer, itemShape, baseMatches);
-            if (action == TabletReforgeGuards::ClipboardAction::Restore) {
-                switch (RestoreClipboardSnapshot(copiedSequence)) {
-                    case TabletReforgeGuards::ClipboardRestore::Busy: ScheduleClipboardRestore(copiedSequence); break;
-                    case TabletReforgeGuards::ClipboardRestore::Failed: Stop(Msg::TrF("stop_clipboard_restore")); return;
-                    case TabletReforgeGuards::ClipboardRestore::Restored:
-                    case TabletReforgeGuards::ClipboardRestore::LeftAlone: break;
-                }
-            } else {
-                DropClipboardSnapshot();
-            }
-            // The text is the hovered tablet's only while the cursor stayed on it.
-            if (!CursorAtHover()) { HoverLost(now); return; }
-            switch (TabletReforgeGuards::JudgeCopiedText(TabletReforgeGuards::IsGameItemCopy(writer, itemShape),
-                        baseMatches, GameText::CopiedTextHasRarityLine(copiedUtf8, stashPendingItem_->rarity), isSanctified)) {
-                case TabletReforgeGuards::CopiedTextVerdict::Foreign:
-                    Stop(Msg::TrF("stop_copy_foreign")); return;
-                case TabletReforgeGuards::CopiedTextVerdict::Mismatch:
-                    Stop(Msg::TrF("stop_copy_mismatch")); return;
-                case TabletReforgeGuards::CopiedTextVerdict::Sanctified:
-                    exclusions_.AddSanctified(*stashPendingItem_);
-                    stashSkippedAddresses_.insert(stashPendingItem_->address);
-                    stashPendingItem_.reset(); stashStage_ = StashStage::ReadPage; stashActionAt_ = now;
-                    status_ = Msg::TrF("status_sanctified_left");
-                    return;
-                case TabletReforgeGuards::CopiedTextVerdict::NotSanctified:
-                    break;
+            switch (ReadCopiedItem(now)) {
+                case HoverVerdict::Pending: case HoverVerdict::Copying: case HoverVerdict::Stopped: return;
+                case HoverVerdict::Moved: HoverLost(now); return;
+                case HoverVerdict::Sanctified: LeaveSanctifiedTablet(now); return;
+                case HoverVerdict::NotSanctified: break;
             }
             pendingCleared_ = true;
             // The withdrawal click waits for a scan of the bound page begun after this verdict
@@ -3162,53 +3583,14 @@ class TabletReforgeController {
             if (hoverPaused_) { HoverLost(now); return; }
             if (!CursorAtHover()) { HoverLost(now); return; }
             if (!pendingCleared_) {
-                std::optional<bool> sanctified;
-                if (tooltipConfirmDue_) {
-                    // "Not Sanctified" from the first look counts only when a second one agrees.
-                    if (now < tooltipConfirmAt_) return;
-                    tooltipConfirmDue_ = false;
-                    sanctified = ReadHoveredTabletSanctified(c, *stashPendingItem_, true).sanctified;
-                    tooltipAbsent_ = !sanctified.has_value();
-                } else if (!tooltipAbsent_) {
-                    // Once its tooltip was not found, the copied text decides: the UI is not walked again.
-                    const auto look = ReadHoveredTabletSanctified(c, *stashPendingItem_, false);
-                    if (look.confirmDue) {
-                        tooltipConfirmDue_ = true;
-                        tooltipConfirmAt_ = now + std::chrono::milliseconds(kConfirmLookMs);
+                switch (LookAtHoveredItem(c, now, stashActionAt_)) {
+                    case HoverVerdict::Pending: case HoverVerdict::Stopped: return;
+                    case HoverVerdict::Moved: HoverLost(now); return;
+                    case HoverVerdict::Copying:
+                        stashStage_ = StashStage::WaitTabletClipboard; stashActionAt_ = now;
                         return;
-                    }
-                    sanctified = look.sanctified;
-                    tooltipAbsent_ = !sanctified.has_value();
-                }
-                if (!sanctified) {
-                    switch (BeginClipboardTabletRead(c)) {
-                        case ClipboardStart::Moved:
-                            HoverLost(now); return;
-                        case ClipboardStart::Refused:
-                            // The clipboard holds something that cannot be put back safely: no Ctrl+C is
-                            // sent.
-                            Stop(Msg::TrF("stop_inspection", { { "reason", clipboardReadFailure_ } })); return;
-                        case ClipboardStart::Retry:
-                            RequestScan(c, 1);
-                            if (stashInventoryId_ > 0) RequestScan(c, stashInventoryId_);
-                            if (now - stashActionAt_ < std::chrono::seconds(3)) {
-                                status_ = Msg::TrF("status_wait_inspect", { { "reason", clipboardReadFailure_ } });
-                                return;
-                            }
-                            Stop(Msg::TrF("stop_inspection", { { "reason", clipboardReadFailure_ } })); return;
-                        case ClipboardStart::Started:
-                            break;
-                    }
-                    stashStage_ = StashStage::WaitTabletClipboard; stashActionAt_ = now;
-                    status_ = Msg::TrF("status_checking_text");
-                    return;
-                }
-                if (*sanctified) {
-                    exclusions_.AddSanctified(*stashPendingItem_);
-                    stashSkippedAddresses_.insert(stashPendingItem_->address);
-                    stashPendingItem_.reset(); stashStage_ = StashStage::ReadPage; stashActionAt_ = now;
-                    status_ = Msg::TrF("status_sanctified_left");
-                    return;
+                    case HoverVerdict::Sanctified: LeaveSanctifiedTablet(now); return;
+                    case HoverVerdict::NotSanctified: break;
                 }
                 pendingCleared_ = true;   // proven not Sanctified: the next ticks only revalidate and click
                 // As after the copied text: the click waits for a scan begun after this verdict.
@@ -3507,10 +3889,14 @@ public:
         if (pending_ || Running()) return true;
         return stashCycle_ && stashStage_ != StashStage::Idle && stashStage_ != StashStage::Finished;
     }
-    // Draw it with Msg::Render(Status(), PluginSDK::I18n::Tr).
+    // Draw it with Msg::Render(Status(), lookup), the lookup asking for TextKey(key).
     const Msg::Line& Status() const { return status_; }
+    // The key whose text the running (or last) cycle shows for a status key (RelicTexts.h).
+    const char* TextKey(const char* key) const { return RelicCycle() ? Msg::RelicKey(key) : key; }
+    CycleKind Kind() const { return cycleKind_; }
     // The SDK call a refused Start found missing (nullptr: none), for the plugin's log line.
     const char* MissingHostCapability() const { return missingCapability_; }
+    int NeededHostVersion() const { return RelicCycle() ? kRelicHostVersion : TabletReforgeGuards::kRequiredHostVersion; }
     void Stop(Msg::Line reason) {
         if (debugRecording_ && !failedStashWalk_.empty() && !pluginDirectory_.empty())
             WriteStashDiscoveryDump(pluginDirectory_, failedStashWalk_, failedStashWalkBudget_, "at the stop",
@@ -3531,7 +3917,7 @@ public:
         scans_.Reset();
         stashPendingItem_.reset(); status_ = std::move(reason);
     }
-    void Reset() { Stop(Msg::TrF(kIdleStatus)); }
+    void Reset() { Stop(Msg::TrF(kIdleStatus)); cycleKind_ = CycleKind::Tablets; }
     // OnEnable (disabling = false) / OnDisable (true). It also clears the StashObjects scan flag on the host,
     // whatever set it.
     void Reset(const PluginSDK::Context* c, bool disabling) {
@@ -3563,24 +3949,8 @@ public:
                            uint8_t rarityMask, int transferDelayMs, int pulseMs,
                            const std::string& tabletTabName = {}) {
         if (Busy() || stashCycle_) return;
-        TabletReforgeGuards::HostCapabilities capabilities;
-        capabilities.inventorySnapshots = c->Inventory.ReadSnapshot(1).Supported;
-        capabilities.stashTabs = c->Game.HasStashTabs();
-        capabilities.stashObjects = c->Game.HasStashObjects();
-        capabilities.entityScanFlags = c->Overlay.HasEntityScanFlags();
-        capabilities.controlNames = c->Ui.HasControlNames();
-        capabilities.automationFlag = c->Game.HasHostAutomationFlag();
-        capabilities.infoWindows = c->Overlay.HasInfoWindows();
-        missingCapability_ = TabletReforgeGuards::FirstMissingCapability(capabilities);
-        if (missingCapability_) {
-            status_ = Msg::TrF("stop_host_too_old",
-                { { "version", std::to_string(TabletReforgeGuards::kRequiredHostVersion) } });
-            return;
-        }
-        if (!c->Game.IsInGame() || !c->Game.GetGameWindow()) {
-            status_ = Msg::TrF("status_start_needs_game");
-            return;
-        }
+        cycleKind_ = CycleKind::Tablets;
+        if (!HostCanRun(c)) return;
         stashCategories_.clear();
         for (const auto* key : StashCategoryOrder) {
             const auto rule = std::find_if(typeRules.begin(), typeRules.end(), [&](const auto& item) {
@@ -3591,6 +3961,54 @@ public:
         if (stashCategories_.empty() || rarityMask == 0) {
             status_ = Msg::TrF("status_select_category"); return;
         }
+        BeginCycle(c, transferDelayMs, pulseMs);
+        stashTypeRules_ = typeRules;
+        stashTabName_ = tabletTabName;
+        stashRarityMask_ = rarityMask;
+        RequestStashObjectScan(c);
+        // A POEFixer window in front is hidden, or the player asked to close it, by the first tick
+        // (DismissHostWindowForCycle).
+        status_ = Msg::TrF("status_starting");
+    }
+    // The relics of the bag, by `rules`: no stash, no entity scan. The speed setting is the tablets'.
+    void RequestRelicCycle(const PluginSDK::Context* c, const RelicRules& rules, int transferDelayMs, int pulseMs) {
+        if (Busy() || stashCycle_) return;
+        cycleKind_ = CycleKind::BagRelics;
+        if (!HostCanRun(c)) return;
+        if (!AnyRelicKind(rules)) { status_ = Msg::TrF("status_relic_select_kind"); return; }
+        BeginCycle(c, transferDelayMs, pulseMs);
+        relicRules_ = rules;
+        relicTrios_ = 0;
+        status_ = Msg::TrF("status_starting");
+    }
+private:
+    // The host has every call the cycle needs and a character is in the game; else the status says what is
+    // missing.
+    bool HostCanRun(const PluginSDK::Context* c) {
+        TabletReforgeGuards::HostCapabilities capabilities;
+        capabilities.inventorySnapshots = c->Inventory.ReadSnapshot(1).Supported;
+        capabilities.stashTabs = c->Game.HasStashTabs();
+        capabilities.stashObjects = c->Game.HasStashObjects();
+        capabilities.entityScanFlags = c->Overlay.HasEntityScanFlags();
+        capabilities.controlNames = c->Ui.HasControlNames();
+        capabilities.automationFlag = c->Game.HasHostAutomationFlag();
+        capabilities.infoWindows = c->Overlay.HasInfoWindows();
+        missingCapability_ = TabletReforgeGuards::FirstMissingCapability(capabilities);
+        // An older host says "not mirrored" of every item (RelicReforge.h kRelicHostVersion).
+        if (!missingCapability_ && RelicCycle() && !c->Inventory.HasAllModValues())
+            missingCapability_ = "Inventory.ReadItemMods with the mirrored flag";
+        if (missingCapability_) {
+            status_ = Msg::TrF("stop_host_too_old", { { "version", std::to_string(NeededHostVersion()) } });
+            return false;
+        }
+        if (!c->Game.IsInGame() || !c->Game.GetGameWindow()) {
+            status_ = Msg::TrF("status_start_needs_game");
+            return false;
+        }
+        return true;
+    }
+    // Everything a cycle of either kind starts from; the caller sets its own choices after it.
+    void BeginCycle(const PluginSDK::Context* c, int transferDelayMs, int pulseMs) {
         stashCycle_ = true; stashStage_ = StashStage::PendingStart;
         stashStartChecked_ = false; stashActionAt_ = Clock::now();
         UnbindStashPage();
@@ -3607,10 +4025,8 @@ public:
         stashWalkAt_ = {}; benchSearchAt_ = {}; benchClosedReadings_ = 0;
         scans_.Reset();
         bagMemo_.Reset(); bagSight_ = {}; hoverThrottle_.Reset(); worldClickThrottle_.Reset();
-        stashTypeRules_ = typeRules;
-        stashTabName_ = tabletTabName;
         stashResumeForDeposit_ = false;
-        stashRarityMask_ = rarityMask; stashCategory_ = stashPage_ = 0;
+        stashCategory_ = stashPage_ = 0;
         stashPendingItem_.reset(); stashFromExhaustion_ = false;
         stashDepositIneligibleOnly_ = false; stashDepositInit_ = false; stashDepositItem_.reset();
         inputTransferDelayMs_ = TabletReforgeDefaults::EffectiveTransferDelayMs(transferDelayMs);
@@ -3625,11 +4041,9 @@ public:
         lastTabletWalk_ = TabletReforgeGuards::TabletWalk::Unjudged;
         stashDiscoveryWritten_ = false;
         rejectedTabs_.clear(); failedStashWalk_.clear(); lastStashWalk_ = {};
-        RequestStashObjectScan(c);
-        // A POEFixer window in front is hidden, or the player asked to close it, by the first tick
-        // (DismissHostWindowForCycle).
-        status_ = Msg::TrF("status_starting");
+        benchWalkAt_ = {}; benchOffWhenEmpty_ = false;
     }
+public:
     void Tick(const PluginSDK::Context* c, const std::filesystem::path& directory) {
         ctx_ = c;
         if (pluginDirectory_ != directory) pluginDirectory_ = directory;
@@ -3686,10 +4100,7 @@ public:
         if (!Running()) return;
         if (!Ready(c)) { Stop(Msg::TrF("stop_bench_closed")); return; }
         if (now > deadline_) { Stop(Msg::TrF("stop_no_confirmation")); return; }
-        const int phaseDelayMs = phase_ == Phase::WaitForge ? kForgeResultReadyPauseMs
-            : ((phase_ == Phase::Transfer || phase_ == Phase::WaitTransfer)
-                ? inputTransferDelayMs_ : kActionDelayMs);
-        if (now - actionAt_ < std::chrono::milliseconds(phaseDelayMs)) return;
+        if (now - actionAt_ < std::chrono::milliseconds(PhaseDelayMs())) return;
         const auto snapshot = ReadBag(c);
         if (!snapshot.Ready || snapshot.ScanStamp == stamp_) return;
         if (snapshot.AreaChangeCounter != area_) { Stop(Msg::TrF("stop_stale_inventory")); return; }
@@ -3702,6 +4113,7 @@ public:
             Stop(Msg::TrF("stop_grid_hidden")); return;
         }
         const auto& bag = Bag(c, inv, snapshot.AreaChangeCounter, snapshot.ScanStamp);
+        if (RelicCycle() && TickRelics(c, snapshot, bag, now)) return;
         if (phase_ == Phase::InitialScan) {
             std::vector<ReforgeItem> candidates;
             for (const auto& [address, identity] : bag) {
@@ -3787,7 +4199,9 @@ public:
             if (!CursorProvenEmpty(c)) return;
             transferMismatchAt_ = {}; transferMismatchScans_ = 0;
             expected_ = std::move(desired);
-            phase_ = ++item_ == 3 ? Phase::Forge : Phase::Transfer;
+            ++item_;
+            if (RelicCycle()) { EnterRelicStep(c, item_ == 3 ? Phase::RelicAccept : Phase::RelicHover, now); return; }
+            phase_ = item_ == 3 ? Phase::Forge : Phase::Transfer;
             actionAt_ = now; deadline_ = now + std::chrono::seconds(6); return;
         }
         if (phase_ == Phase::Forge) {
@@ -3827,12 +4241,20 @@ public:
             const auto result = Identity(c, kBagInventoryId, *resultEntry, nullptr, nullptr, true);
             if (!result.modsKnown) { RequestScan(c, 1); return; }
             if (!SameIdentity(result, additions.begin()->second)) { RequestScan(c, 1); return; }
-            if (TabletCategory(result) != TabletCategory(batches_[batch_][0]) ||
-                result.rarity != batches_[batch_][0].rarity) {
+            const bool expectedResult = RelicCycle() ? IsRelicResult(result, batches_[batch_])
+                : TabletCategory(result) == TabletCategory(batches_[batch_][0]) &&
+                    result.rarity == batches_[batch_][0].rarity;
+            if (!expectedResult) {
                 Stop(Msg::TrF("stop_unexpected_result")); return;
             }
             if (!CursorProvenEmpty(c)) return;   // nothing else came onto the mouse cursor
             exclusions_.AddResult(result);
+            if (EndOfPass(cycleKind_) == PassEnd::Finish) {
+                ++relicTrios_;
+                expected_ = bag;
+                NextRelicTrio(c, bag, now);
+                return;
+            }
             for (const auto& tablet : batches_[batch_]) stashSessionAddresses_.erase(tablet.address);
             stashSessionAddresses_.insert(additions.begin()->first);
             expected_ = bag;
